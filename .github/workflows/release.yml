@@ -1,0 +1,78 @@
+# Сборка и публикация релиза библиотеки GuildWyd Game SDK.
+#
+# Запуск: пуш тега вида v* (например v0.3.0).
+# Результат: GitHub Release с архивом guildwyd-game-sdk-<версия>-windows-x64.zip,
+# внутри — guildwyd_game_sdk.dll + gw_sdk.h + README + LICENSE.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Версия из тега
+        shell: pwsh
+        run: |
+          $ver = "${env:GITHUB_REF_NAME}" -replace '^v',''
+          echo "SDK_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "Версия релиза: $ver"
+
+      - name: Проверка совпадения версии в Cargo.toml
+        shell: pwsh
+        run: |
+          $toml = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+                  Select-Object -First 1
+          $cargoVer = $toml.Matches[0].Groups[1].Value
+          if ($cargoVer -ne $env:SDK_VERSION) {
+            Write-Error "Тег v$env:SDK_VERSION не совпадает с version=$cargoVer в Cargo.toml"
+            exit 1
+          }
+
+      - name: Сборка DLL
+        run: cargo build --release --locked
+
+      - name: Генерация заголовка gw_sdk.h
+        run: |
+          cargo install cbindgen --locked
+          cbindgen --config cbindgen.toml --crate guildwyd-game-sdk --output gw_sdk.h
+
+      - name: Проверка, что коммитный gw_sdk.h совпадает со свежесгенерированным
+        shell: bash
+        run: |
+          if ! git diff --quiet -- gw_sdk.h; then
+            echo "::warning::gw_sdk.h в репозитории устарел — в релиз пойдёт свежий, закоммитьте его"
+          fi
+
+      - name: Упаковка
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/guildwyd_game_sdk.dll dist/
+          Copy-Item gw_sdk.h dist/
+          Copy-Item README.md, LICENSE dist/
+          $zip = "guildwyd-game-sdk-$env:SDK_VERSION-windows-x64.zip"
+          Compress-Archive -Path dist/* -DestinationPath $zip
+          echo "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Публикация релиза
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP }}
+          generate_release_notes: true
+          body: |
+            Нативная DLL для встраивания в игры на платформе GuildWyd: ачивки, прогресс, DLC, офлайн-очередь.
+            В архиве: `guildwyd_game_sdk.dll`, `gw_sdk.h`, README и лицензия.
+            Интеграция за 15 минут — см. README репозитория.

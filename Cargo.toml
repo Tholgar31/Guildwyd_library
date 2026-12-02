@@ -1,0 +1,23 @@
+[package]
+name = "guildwyd-game-sdk"
+version = "0.2.9"
+edition = "2021"
+description = "Нативный in-game SDK платформы GuildWyd: сессии, ачивки, DLC. Rust-ядро со стабильным C ABI (см. docs/game-sdk-spec.md)."
+license = "Apache-2.0"
+repository = "https://github.com/Tholgar31/Guildwyd_library"
+readme = "README.md"
+keywords = ["game", "sdk", "achievements", "ffi"]
+categories = ["api-bindings", "game-development"]
+
+# Репозиторий standalone: запрещаем cargo искать родительский workspace
+# (актуально при сборке внутри каталога другого проекта).
+[workspace]
+
+[lib]
+# cdylib — guildwyd_game_sdk.dll для линковки в игры; rlib — для тестовой демо-игры (examples/demo_game.rs)
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }

@@ -1,0 +1,14 @@
+language = "C"
+pragma_once = true
+autogen_warning = "/* Сгенерировано cbindgen — не редактировать вручную */"
+usize_is_size_t = true
+
+[export]
+include = ["GW_Result", "GW_State", "GW_AchievementCb"]
+
+[enum]
+rename_variants = "ScreamingSnakeCase"
+prefix_with_name = true
+
+[fn]
+rename_args = "SnakeCase"
