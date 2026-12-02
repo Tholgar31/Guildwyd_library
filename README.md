@@ -83,6 +83,18 @@ int main(void) {
 Полный рабочий пример со всеми 8 функциями — [`c_import_test.c`](c_import_test.c) (собирается `cl c_import_test.c` на MSVC).
 Подробный гайд с вариантами линковки, правилами жизненного цикла и отладкой — **[docs/game-sdk-integration-guide.md](docs/game-sdk-integration-guide.md)**.
 
+### Готовые обёртки для движков
+
+Не хочется возиться с `LoadLibrary` — берите готовую обёртку (в zip релиза, папка `wrappers/`):
+
+| Движок | Что внутри | Инструкция |
+|---|---|---|
+| **Unity** | C# P/Invoke + `GuildWydManager` (MonoBehaviour с готовым жизненным циклом, UnityEvent для тостов) | [wrappers/unity/README.md](wrappers/unity/README.md) |
+| **Unreal Engine** | Плагин `GuildWydSDK`: `GameInstanceSubsystem`, Blueprint-ноды, делегат для тостов | [wrappers/unreal/README.md](wrappers/unreal/README.md) |
+| Godot | планируется (GDExtension поверх той же DLL) | — |
+
+Интеграция через обёртку сводится к: положить DLL в `Plugins`, повесить один компонент/подсистему, вызывать `Unlock("first_blood")` по игровым событиям.
+
 ### Жизненный цикл (запомнить 4 строки)
 
 ```c

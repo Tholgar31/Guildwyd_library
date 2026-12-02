@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.3.0",
+	"FriendlyName": "GuildWyd SDK",
+	"Description": "Ачивки, прогресс и DLC платформы GuildWyd через нативную DLL (C ABI). Создано из gw_sdk.h.",
+	"Category": "GuildWyd",
+	"CreatedBy": "GuildWyd",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "GuildWydSDK",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

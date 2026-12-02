@@ -1,6 +1,6 @@
 [package]
 name = "guildwyd-game-sdk"
-version = "0.2.10"
+version = "0.3.0"
 edition = "2021"
 description = "Нативный in-game SDK платформы GuildWyd: сессии, ачивки, DLC. Rust-ядро со стабильным C ABI (см. docs/game-sdk-spec.md)."
 license = "Apache-2.0"

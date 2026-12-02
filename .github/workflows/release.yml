@@ -63,6 +63,8 @@ jobs:
           Copy-Item target/release/guildwyd_game_sdk.dll dist/
           Copy-Item gw_sdk.h dist/
           Copy-Item README.md, LICENSE dist/
+          # Обёртки для движков едут в том же архиве — разработчик берёт всё сразу
+          Copy-Item wrappers -Destination dist/wrappers -Recurse
           $zip = "guildwyd-game-sdk-$env:SDK_VERSION-windows-x64.zip"
           Compress-Archive -Path dist/* -DestinationPath $zip
           echo "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
