@@ -91,7 +91,7 @@ int main(void) {
 |---|---|---|
 | **Unity** | C# P/Invoke + `GuildWydManager` (MonoBehaviour с готовым жизненным циклом, UnityEvent для тостов) | [wrappers/unity/README.md](wrappers/unity/README.md) |
 | **Unreal Engine** | Плагин `GuildWydSDK`: `GameInstanceSubsystem`, Blueprint-ноды, делегат для тостов | [wrappers/unreal/README.md](wrappers/unreal/README.md) |
-| Godot | планируется (GDExtension поверх той же DLL) | — |
+| **Godot** | GDExtension: нода `GuildWyd` с готовым жизненным циклом, сигнал для тостов (Godot 4.2+) | [wrappers/godot/README.md](wrappers/godot/README.md) |
 
 Интеграция через обёртку сводится к: положить DLL в `Plugins`, повесить один компонент/подсистему, вызывать `Unlock("first_blood")` по игровым событиям.
 

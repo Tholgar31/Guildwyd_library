@@ -1,0 +1,9 @@
+[configuration]
+
+entry_symbol = "guildwyd_library_init"
+compatibility_minimum = "4.2"
+
+[libraries]
+
+windows.debug.x86_64 = "res://addons/guildwyd/bin/libguildwyd.windows.template_debug.x86_64.dll"
+windows.release.x86_64 = "res://addons/guildwyd/bin/libguildwyd.windows.template_release.x86_64.dll"

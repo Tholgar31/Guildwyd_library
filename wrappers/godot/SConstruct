@@ -1,0 +1,18 @@
+#!/usr/bin/env python
+# Сборка GDExtension обёртки. Требует godot-cpp рядом с этой папкой:
+#   git clone https://github.com/godotengine/godot-cpp -b 4.2
+#   scons platform=windows target=template_release
+import os
+
+env = SConscript("godot-cpp/SConstruct")
+
+env.Append(CPPPATH=["src/"])
+sources = Glob("src/*.cpp")
+
+# bin/libguildwyd.windows.template_release.x86_64.dll и аналогично для debug
+library = env.SharedLibrary(
+    "bin/libguildwyd{}{}".format(env["suffix"], env["SHLIBSUFFIX"]),
+    source=sources,
+)
+
+Default(library)
