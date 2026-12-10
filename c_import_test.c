@@ -1,12 +1,14 @@
 /* Проверка импорта Game SDK: gw_sdk.h + guildwyd_game_sdk.dll.
-   Аргументы: 1) имя DLL  2) game_id (0 = взять из GW_GAME_ID).
-   Имитирует то, что делает движок игры (C/C++). */
+   Аргументы: 1) имя DLL.
+   Имитирует то, что делает движок игры (C/C++).
+   game_id не нужен: идентичность приходит из env GW_SESSION_TICKET
+   (его выставляет лаунчер) или из реестра локальных установок. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "gw_sdk.h"
 
-typedef enum GW_Result(__cdecl *pfn_Init)(uint64_t);
+typedef enum GW_Result(__cdecl *pfn_Init)(void);
 typedef void(__cdecl *pfn_Shutdown)(void);
 typedef void(__cdecl *pfn_Tick)(void);
 typedef enum GW_State(__cdecl *pfn_GetState)(void);
@@ -25,7 +27,6 @@ static void __cdecl on_unlock(const char *api_name, const char *title, const cha
 int main(int argc, char **argv)
 {
     const char *dll_name = (argc > 1) ? argv[1] : "guildwyd_game_sdk.dll";
-    uint64_t gid = (argc > 2) ? _strtoui64(argv[2], NULL, 10) : 0;
 
     HMODULE h = LoadLibraryA(dll_name);
     if (!h)
@@ -61,8 +62,8 @@ int main(int argc, char **argv)
 
     set_cb((GW_AchievementCb)on_unlock, NULL);
 
-    enum GW_Result r = init(gid);
-    printf("GW_Init(%llu) = %d (0=Ok, 2=InvalidArgument)\n", (unsigned long long)gid, (int)r);
+    enum GW_Result r = init();
+    printf("GW_Init() = %d (0=Ok)\n", (int)r);
     if (r != GW_RESULT_OK)
     {
         printf("state after failed init = %d (0=Uninitialized)\n", (int)get_state());

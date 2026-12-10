@@ -2,9 +2,10 @@
 //!
 //! Имитирует game loop: Init → пара ачивок → Tick в цикле → Shutdown.
 //! Запуск с «лаунчером» (онлайн):
-//!   set GW_SESSION_TICKET=... && set GW_GAME_ID=27 && demo_game.exe
-//! Запуск без лаунчера (офлайн, ачивки в кэш):
-//!   demo_game.exe 27
+//!   set GW_SESSION_TICKET=... && demo_game.exe
+//! Запуск без лаунчера (если лаунчер уже запускал эту игру хотя бы раз,
+//! идентичность восстановится по реестру установок):
+//!   demo_game.exe
 
 use guildwyd_game_sdk::*;
 use std::ffi::c_char;
@@ -21,15 +22,12 @@ unsafe extern "C" fn on_unlock(
 }
 
 fn main() {
-    let game_id: u64 = std::env::args()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-
     GW_SetAchievementCallback(Some(on_unlock), std::ptr::null_mut());
 
-    match GW_Init(game_id) {
-        GW_Result::Ok => println!("GW_Init: OK (game_id={game_id})"),
+    // game_id больше не нужен: идентичность приходит из GW_SESSION_TICKET,
+    // а без лаунчера — из реестра локальных установок.
+    match GW_Init() {
+        GW_Result::Ok => println!("GW_Init: OK"),
         e => {
             eprintln!("GW_Init failed: {e:?}");
             std::process::exit(1);

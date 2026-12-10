@@ -25,6 +25,10 @@ typedef enum GW_Result {
    * Внутренняя ошибка (паника поймана, диск и т.п.).
    */
   GW_RESULT_INTERNAL_ERROR = 3,
+  /**
+   * Нет launcher ticket и локально известной идентичности.
+   */
+  GW_RESULT_NO_LAUNCHER = 4,
 } GW_Result;
 
 /**
@@ -32,15 +36,15 @@ typedef enum GW_Result {
  */
 typedef enum GW_State {
   /**
-   * GW_Init не вызывался.
+   * GW_Init не вызывался или GW_Shutdown уже завершил SDK.
    */
   GW_STATE_UNINITIALIZED = 0,
   /**
-   * Лаунчер не запускал игру (нет ticket) — офлайн навсегда в этой сессии.
+   * Нет активной сессии. Может быть известна только локальная идентичность.
    */
   GW_STATE_NO_LAUNCHER = 1,
   /**
-   * Ticket был, но сессия не поднялась (сеть/сервер) — кэшируем, синк позже.
+   * Есть ticket или идентичность, но активной серверной сессии нет.
    */
   GW_STATE_OFFLINE = 2,
   /**
@@ -59,14 +63,21 @@ typedef void (*GW_AchievementCb)(const char *api_name,
                                  void *user);
 
 /**
- * Инициализация. Читает GW_SESSION_TICKET / GW_GAME_ID / GW_BRANCH из окружения
- * (их выставляет лаунчер). game_id из аргумента приоритетнее env.
+ * Инициализация без game_id.
+ *
+ * Читает `GW_SESSION_TICKET` и `GW_BRANCH` из окружения процесса. Сервер по
+ * ticket возвращает `game_id` и `player.id`; SDK сам открывает кэш вида
+ * `games/<game_id>/players/<player_id>/`.
+ *
+ * Если ticket отсутствует, SDK пытается восстановить последнюю идентичность
+ * текущего executable из локального `installations.json`.
+ *
  * Никогда не блокирует игру надолго: сеть уходит в фоновый поток.
  */
-enum GW_Result GW_Init(uint64_t game_id);
+enum GW_Result GW_Init(void);
 
 /**
- * Корректное завершение: остановить worker, финальный flush очереди.
+ * Корректное завершение: остановить worker, короткий best-effort flush.
  */
 void GW_Shutdown(void);
 
@@ -81,13 +92,13 @@ void GW_Tick(void);
 enum GW_State GW_GetState(void);
 
 /**
- * Установлен ли DLC (по данным лаунчера/сервера; в офлайне — кэш).
+ * Установлен ли DLC (по данным сервера; в офлайне — кэш известной идентичности).
  */
 bool GW_IsDlcInstalled(uint64_t dlc_id);
 
 /**
- * Разблокировать ачивку. Неблокирующе: событие в очередь + на диск,
- * отправка — фоновым потоком. Колбэк придёт в GW_Tick после подтверждения.
+ * Разблокировать ачивку. Неблокирующе: событие в очередь, отправка — фоном.
+ * Колбэк и тост приходят только после подтверждения сервером.
  */
 enum GW_Result GW_UnlockAchievement(const char *api_name);
 

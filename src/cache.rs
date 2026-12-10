@@ -1,12 +1,19 @@
-//! Дисковый кэш SDK: офлайн-очередь событий, определения ачивок, список DLC.
+//! Дисковый кэш SDK: очереди событий, определения ачивок, DLC и реестр установок.
 //!
-//! Каталог: `%APPDATA%/GuildWyd/game-sdk/<game_id>/` (Windows),
-//! `~/.local/share/GuildWyd/game-sdk/<game_id>/` (прочие).
+//! Целевая модель версии 0.4.0: постоянный кэш создаётся только после того,
+//! как SDK узнал `(game_id, player_id)`. Это исключает перенос событий одного
+//! пользователя в сессию другого пользователя на том же компьютере.
 //!
-//! Формат очереди — JSONL (events.jsonl): append-only, переживает краш игры.
-//! Запись атомарна: сначала flush+sync, потом событие считается поставленным.
+//! Структура:
+//! `%APPDATA%/GuildWyd/game-sdk/games/<game_id>/players/<player_id>/`
+//!
+//! `installations.json` в корне связывает исполняемый файл с последней
+//! подтверждённой идентичностью. Он нужен только для прямого запуска игры без
+//! лаунчера и не используется для авторизации.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -32,16 +39,91 @@ pub struct AchievementDef {
     pub max_progress: Option<u32>,
 }
 
+/// Запись реестра локальных установок.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallationRecord {
+    pub game_id: u64,
+    pub player_id: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct InstallationsFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    installations: HashMap<String, InstallationRecord>,
+}
+
 pub struct Cache {
     dir: PathBuf,
 }
 
 impl Cache {
-    /// Создаёт каталог кэша (если нет) и возвращает handle.
-    pub fn open(game_id: u64) -> std::io::Result<Self> {
-        let dir = cache_root().join(game_id.to_string());
+    /// Открыть постоянный кэш конкретного пользователя конкретной игры.
+    pub fn open_user(game_id: u64, player_id: u64) -> std::io::Result<Self> {
+        let dir = cache_root()
+            .join("games")
+            .join(game_id.to_string())
+            .join("players")
+            .join(player_id.to_string());
         fs::create_dir_all(&dir)?;
         Ok(Self { dir })
+    }
+
+    /// SHA-256 от нормализованного пути текущего executable.
+    ///
+    /// Реестр локальных установок связывается именно с executable, поэтому
+    /// прямой запуск той же сборки может восстановить последнюю идентичность.
+    pub fn current_install_id() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let exe = fs::canonicalize(&exe).unwrap_or(exe);
+        let normalized = exe.to_string_lossy();
+        let normalized = if cfg!(windows) {
+            normalized.to_lowercase()
+        } else {
+            normalized.into_owned()
+        };
+
+        let digest = Sha256::digest(normalized.as_bytes());
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        Some(out)
+    }
+
+    /// Найти последнюю подтверждённую идентичность для executable.
+    pub fn lookup_installation(install_id: &str) -> Option<InstallationRecord> {
+        load_installations()
+            .installations
+            .get(install_id)
+            .cloned()
+    }
+
+    /// Сохранить идентичность, подтверждённую сервером.
+    pub fn save_installation(
+        install_id: &str,
+        game_id: u64,
+        player_id: u64,
+    ) -> std::io::Result<()> {
+        fs::create_dir_all(cache_root())?;
+        let mut data = load_installations();
+        data.version = 1;
+        data.installations.insert(
+            install_id.to_string(),
+            InstallationRecord {
+                game_id,
+                player_id,
+                updated_at: now_iso8601(),
+            },
+        );
+
+        let path = installations_path();
+        let tmp = cache_root().join("installations.json.tmp");
+        let json = serde_json::to_vec_pretty(&data).map_err(std::io::Error::other)?;
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)
     }
 
     /// Добавить событие в очередь (append-only JSONL).
@@ -66,9 +148,6 @@ impl Cache {
     }
 
     /// Снимок очереди: события + длина файла на момент чтения.
-    ///
-    /// Длина нужна, чтобы при очистке не потерять события, которые игра
-    /// дописала, пока запрос к серверу был в полёте: они лежат за снимком.
     pub fn read_events_snapshot(&self) -> (Vec<Event>, usize) {
         let Ok(bytes) = fs::read(self.dir.join("events.jsonl")) else {
             return (Vec::new(), 0);
@@ -78,8 +157,7 @@ impl Cache {
         (events, bytes.len())
     }
 
-    /// Оставить в очереди обработанные-но-отклонённые события плюс всё, что
-    /// дописали во время синка (хвост файла после снимка). Пусто → файл удаляем.
+    /// Оставить отклонённые события плюс хвост, дописанный игрой во время синка.
     pub fn rewrite_after_sync(&self, kept: &[Event], snapshot_len: usize) -> std::io::Result<()> {
         let path = self.dir.join("events.jsonl");
         let current = fs::read(&path).unwrap_or_default();
@@ -106,7 +184,6 @@ impl Cache {
     }
 
     /// Отложить событие в аудит-файл `dropped.jsonl`, когда ретраи исчерпаны.
-    /// Ничего не пропадает молча — причину видно в кэше игры.
     pub fn push_dropped(&self, ev: &Event, reason: &str) -> std::io::Result<()> {
         let mut line = serde_json::json!({
             "event": ev,
@@ -123,9 +200,6 @@ impl Cache {
     }
 
     /// Строка диагностики синка в `sync.log` рядом с кэшем.
-    ///
-    /// stderr игры мы не видим, поэтому всё, что важно для разбора («сколько
-    /// событий ушло, что ответил сервер»), дублируем в файл.
     pub fn append_sync_log(&self, line: &str) {
         let mut entry = String::new();
         entry.push('[');
@@ -143,14 +217,14 @@ impl Cache {
     }
 
     /// Счётчик неудачных попыток по ключу события (чтобы не ретраить вечно).
-    pub fn load_attempts(&self) -> std::collections::HashMap<String, u32> {
+    pub fn load_attempts(&self) -> HashMap<String, u32> {
         fs::read(self.dir.join("events-attempts.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
 
-    pub fn save_attempts(&self, attempts: &std::collections::HashMap<String, u32>) -> std::io::Result<()> {
+    pub fn save_attempts(&self, attempts: &HashMap<String, u32>) -> std::io::Result<()> {
         let json = serde_json::to_vec(attempts).map_err(std::io::Error::other)?;
         fs::write(self.dir.join("events-attempts.json"), json)
     }
@@ -178,18 +252,17 @@ impl Cache {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
+}
 
-    /// Токен сессии — чтобы после перезапуска игры не менять ticket заново.
-    pub fn save_session_token(&self, token: &str) -> std::io::Result<()> {
-        fs::write(self.dir.join("session"), token)
-    }
+fn load_installations() -> InstallationsFile {
+    fs::read(installations_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
 
-    pub fn load_session_token(&self) -> Option<String> {
-        fs::read_to_string(self.dir.join("session"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
+fn installations_path() -> PathBuf {
+    cache_root().join("installations.json")
 }
 
 fn cache_root() -> PathBuf {
@@ -207,13 +280,12 @@ fn cache_root() -> PathBuf {
     }
 }
 
-/// Текущее время в ISO-8601 UTC без внешних зависимостей (достаточно для unlocked_at).
+/// Текущее время в ISO-8601 UTC без внешних зависимостей.
 pub fn now_iso8601() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Грубое, но валидное преобразование: сервер принимает RFC3339, точность до секунды.
     let (days, rem) = (secs / 86400, secs % 86400);
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let (y, mo, d) = days_to_ymd(days);
@@ -227,9 +299,22 @@ fn days_to_ymd(z: u64) -> (i64, u32, u32) {
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let doy = (doe - (365 * yoe + yoe / 4 - yoe / 100 + yoe / 400)) as u32;
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_id_is_stable() {
+        let first = Cache::current_install_id().expect("install id");
+        let second = Cache::current_install_id().expect("install id");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 64);
+    }
 }

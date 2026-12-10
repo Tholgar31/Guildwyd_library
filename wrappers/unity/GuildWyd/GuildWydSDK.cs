@@ -11,6 +11,8 @@ namespace GuildWyd
         NotInitialized = 1,
         InvalidArgument = 2,
         InternalError = 3,
+        /// <summary>Игру ни разу не запускал лаунчер — идентичность неизвестна.</summary>
+        NoLauncher = 4,
     }
 
     /// <summary>Состояние SDK (зеркало GW_State из gw_sdk.h).</summary>
@@ -102,7 +104,7 @@ namespace GuildWyd
         // ---- P/Invoke -------------------------------------------------------------
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "GW_Init")]
-        static extern Result GW_Init_raw(ulong gameId);
+        static extern Result GW_Init_raw();
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "GW_Shutdown")]
         static extern void GW_Shutdown_raw();
@@ -131,11 +133,11 @@ namespace GuildWyd
         // ---- Публичный API ---------------------------------------------------------
 
         /// <summary>
-        /// Инициализация. gameId = 0 → id возьмётся из env GW_GAME_ID (его выставляет
-        /// лаунчер). Без лаунчера вернёт InvalidArgument — игра продолжает работать без SDK.
-        /// Вызывается один раз за процесс.
+        /// Инициализация. game_id не нужен: идентичность приходит из env
+        /// GW_SESSION_TICKET (его выставляет лаунчер), а без лаунчера —
+        /// восстанавливается из реестра локальных установок. Вызывается один раз за процесс.
         /// </summary>
-        public static Result Init(ulong gameId = 0) => GW_Init_raw(gameId);
+        public static Result Init() => GW_Init_raw();
 
         /// <summary>Финальный flush очереди. Зовите при выходе из игры.</summary>
         public static void Shutdown() => GW_Shutdown_raw();
@@ -152,6 +154,7 @@ namespace GuildWyd
         /// <summary>
         /// Разблокировать ачивку. Неблокирующе: событие в очередь, отправка фоном.
         /// Колбэк придёт в Tick() после подтверждения сервером.
+        /// Если игру ни разу не запускал лаунчер, вернёт Result.NoLauncher — это норма.
         /// </summary>
         public static Result UnlockAchievement(string apiName)
         {

@@ -45,7 +45,7 @@ cargo build --release
 #include <windows.h>
 #include "gw_sdk.h"
 
-typedef enum GW_Result (__cdecl *pfn_Init)(uint64_t);
+typedef enum GW_Result (__cdecl *pfn_Init)(void);
 typedef void  (__cdecl *pfn_Shutdown)(void);
 typedef void  (__cdecl *pfn_Tick)(void);
 typedef enum GW_State (__cdecl *pfn_GetState)(void);
@@ -92,7 +92,7 @@ lib /def:gw_sdk.def /out:gw_sdk.lib /machine:x64
 ```c
 // 1. старт игры, один раз за процесс
 GW_SetAchievementCallback(on_unlock, NULL);   // можно до Init
-GW_Result r = GW_Init(0);                     // 0 = id игры придёт от лаунчера (GW_GAME_ID)
+GW_Result r = GW_Init();                      // без аргументов — см. §3.1
 // r != GW_RESULT_OK → SDK недоступен, игра продолжается как обычно
 
 // 2. каждый кадр или хотя бы раз в секунду, на потоке игры
@@ -111,74 +111,65 @@ GW_Shutdown();
 
 Правила:
 
-- `GW_Init` — **один раз за процесс**; после `GW_Shutdown` повторный `Init` в текущей
-  версии не поднимает SDK (известное ограничение, не считать переинициализацией).
+- `GW_Init` — **один раз за процесс**, без аргументов; после `GW_Shutdown` повторный
+  `Init` в текущей версии не поднимает SDK (известное ограничение, не считать
+  переинициализацией).
 - `GW_Tick` — только с одного потока (поток игры). Колбэки приходят внутри `GW_Tick`.
 - Все остальные функции потокобезопасны, сеть уходит в фоновый поток, игра не блокируется.
-- `game_id` обязательно > 0; иначе `GW_RESULT_INVALID_ARGUMENT` (если не задан
-  env `GW_GAME_ID`).
+- `game_id` больше не передаётся вообще — игра его не знает и не должна знать.
 
-### 3.1. Откуда взять game_id (на этапе разработки его обычно ещё нет)
+### 3.1. Откуда SDK узнаёт игру и игрока (auto-init)
 
-Игру интегрируют задолго до того, как она заведена в каталоге, поэтому **хардкодить id
-не нужно**. `GW_Init` берёт его по правилу:
+Игре **не нужен `game_id`** ни на каком этапе — ни в коде, ни в конфиге. Идентичность
+приходит двумя способами:
 
-```
-game_id = (аргумент != 0) ? аргумент : GW_GAME_ID из окружения
-если оба пусты → GW_RESULT_INVALID_ARGUMENT, SDK остаётся выключенным
-```
+1. **Запуск из лаунчера.** Лаунчер выставляет `GW_SESSION_TICKET` в окружении
+   процесса. SDK обменивает тикет на сервере (`POST /api/v1/sessions/exchange`) и
+   получает `game_id` + `player_id` из ответа. Это основной режим.
+2. **Запуск без лаунчера.** SDK ищет текущий exe в локальном реестре установок
+   (`installations.json` — записывается при каждом успешном запуске через лаунчер)
+   и восстанавливает последнюю идентичность этого exe. Так ачивки работают, если
+   игрок запустил игру напрямую после того, как хотя бы раз запускал её через лаунчер.
 
-Лаунчер всегда выставляет `GW_GAME_ID` перед запуском игры, поэтому в игре достаточно:
+Если ни того, ни другого нет (игру ни разу не запускал лаунчер) — вызовы
+`GW_UnlockAchievement`/`GW_SetAchievementProgress` вернут `GW_RESULT_NO_LAUNCHER`,
+событие отбрасывается. Это нормальный режим, не ошибка: игра работает как обычно.
 
-```c
-GW_Init(0);   // id придёт от лаунчера — это основной режим для сборки «для игроков»
-```
+⚠️ События, вызванные до подтверждения тикета (пока сессия поднимается), живут только
+в памяти процесса и не пишутся в общий файл очереди — после успешного exchange они
+переливаются в постоянную очередь конкретного `(game_id, player_id)`.
 
-Что это значит на практике:
-
-| Ситуация | Что писать в `GW_Init` |
-|---|---|
-| Сборка для игроков (запуск из лаунчера) | `0` — id даёт лаунчер |
-| Локальная отладка без лаунчера | `0` + `GW_GAME_ID=<id>` в окружении, либо явный `<id>` |
-| Игры ещё нет в платформе | `0`; `GW_Init` вернёт `INVALID_ARGUMENT`, SDK выключен, игра работает |
-| Отдельный запуск «просто exe» у игрока | `0`; SDK в `NoLauncher`, игра работает |
-
-⚠️ Не вписывайте id «намертво», если игра может запускаться и из лаунчера: сессия
-привязана к паре (игрок, игра) из ticket. Если переданный id не совпадёт с тем, для
-которого выдан ticket, сервер ответит `401 INVALID_TICKET` и SDK уйдёт в `Offline`.
-
-Где взять id, когда он всё-таки нужен (отладка, сборочные скрипты, CI): игра создаётся
-в кабинете разработчика / SDK GUI («Создать игру», `POST /api/v1/developer/games/create`),
-id возвращается сразу — статус модерации на это не влияет. Этот же id нужен для загрузки
-билдов и для создания ачивок (`api_name` живут внутри игры).
-
-Кэш SDK лежит в `%APPDATA%\GuildWyd\game-sdk\<game_id>\`, поэтому при `Init(0)` без
-лаунчера (id неизвестен) кэша нет и создавать его некуда — ещё одна причина, почему
-основной режим игры — запуск через лаунчер.
+Кэш SDK лежит в `%APPDATA%\GuildWyd\game-sdk\games\<game_id>\players\<player_id>\`.
+Поскольку `game_id` и `player_id` известны только после ответа сервера, до этого
+момента кэш не создаётся.
 
 ---
 
 ## 4. Откуда берётся «кто играет»
 
-Игра не спрашивает логин. Лаунчер платформы перед запуском кладёт в окружение процесса:
+Игра не спрашивает логин и не знает `game_id`. Лаунчер платформы перед запуском
+кладёт в окружение процесса:
 
 | Переменная | Значение |
 |---|---|
 | `GW_SESSION_TICKET` | одноразовый ticket (живёт 120 с) |
-| `GW_GAME_ID` | id игры |
 | `GW_BRANCH` | `master` / `staging` / `beta` (необязательно) |
 | `GW_API_URL` | origin API, по умолчанию `https://guildwyd.ru` |
 
-Если переменных нет (игру запустили напрямую, без лаунчера) — SDK в состоянии
-`GW_STATE_NO_LAUNCHER`, ачивки не отправляются. Это нормальный режим, не ошибка.
+`GW_GAME_ID` лаунчер больше не выставляет и SDK его не читает — id игры приходит
+в ответе сервера на exchange тикета.
+
+Если ticket нет — SDK пытается восстановить последнюю идентичность текущего exe
+из реестра установок (§3.1). Если и восстановить нечего — состояние
+`GW_STATE_NO_LAUNCHER`, вызовы ачивок вернут `GW_RESULT_NO_LAUNCHER`. Это нормальный
+режим, не ошибка.
 
 Для ручного теста переменные можно выставить самому:
 
 ```powershell
 $env:GW_SESSION_TICKET="gw_tk_..."
-$env:GW_GAME_ID="27"
 $env:GW_API_URL="https://guildwyd.ru"
-demo_game.exe 27
+demo_game.exe
 ```
 
 ⚠️ `GW_API_URL` — **только origin**, без `/api` и `/api/v1` (SDK сам добавляет путь).
@@ -235,13 +226,16 @@ static void __cdecl on_unlock(const char *api_name, const char *title,
 
 ## 8. Офлайн и очередь
 
-- События пишутся в `%APPDATA%\GuildWyd\game-sdk\<game_id>\events.jsonl` с `fsync`
-  до возврата из `GW_UnlockAchievement` — краш игры событие не теряет.
+- События пишутся в
+  `%APPDATA%\GuildWyd\game-sdk\games\<game_id>\players\<player_id>\events.jsonl`
+  с `fsync` до возврата из `GW_UnlockAchievement` — краш игры событие не теряет.
 - Отправка: при старте, каждые 60 секунд и сразу после `GW_UnlockAchievement`
   (в фоне).
-- Сессия кэшируется (`session`), поэтому повторные запуски не требуют ticket, пока
-  токен жив (24 ч).
-- Кэш общий для всех запусков игры у этого пользователя; чистится удалением папки.
+- Session token живёт только в памяти процесса и на диск не пишется — повторный
+  запуск в новом процессе снова обменивает тикет.
+- До подтверждения тикета события живут только в памяти процесса (§3.1); после
+  успешного exchange они переливаются в постоянную очередь.
+- Кэш per-user: у разных игроков на одной машине свои папки.
 
 ---
 
@@ -258,7 +252,7 @@ public static class GuildWyd {
     public delegate void AchievementCb(IntPtr apiName, IntPtr title, IntPtr iconPath, IntPtr user);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    static extern int GW_Init(ulong gameId);
+    static extern int GW_Init();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     static extern void GW_Shutdown();
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
@@ -277,14 +271,14 @@ public static class GuildWyd {
     // делегат обязан жить в статическом поле, иначе GC соберёт его до вызова из native
     static AchievementCb _cb;
 
-    public static void Init(ulong gameId) {
+    public static void Init() {
         _cb = (a, t, i, u) => {
             string api = Marshal.PtrToStringUTF8(a);
             string title = Marshal.PtrToStringUTF8(t);
             // показать тост
         };
         GW_SetAchievementCallback(_cb, IntPtr.Zero);
-        GW_Init(gameId);
+        GW_Init();
     }
 
     public static void Update() => GW_Tick();
@@ -325,9 +319,9 @@ public static class GuildWyd {
 
 | Симптом | Причина |
 |---|---|
-| `GW_STATE_NO_LAUNCHER` при запуске из лаунчера | лаунчер не прокинул `GW_SESSION_TICKET`/`GW_GAME_ID` |
-| `GW_STATE_OFFLINE` всегда | нет TLS в сборке DLL (нужна 0.2.6+), неверный `GW_API_URL` (с `/api`), сервер недоступен, токен игры не выдан |
-| `GW_Init` → `INVALID_ARGUMENT` | `game_id = 0` и нет `GW_GAME_ID` в окружении |
+| `GW_STATE_NO_LAUNCHER` при запуске из лаунчера | лаунчер не прокинул `GW_SESSION_TICKET` |
+| `GW_STATE_OFFLINE` всегда | нет TLS в сборке DLL (нужна 0.2.6+), неверный `GW_API_URL` (с `/api`), сервер недоступен, тикет истёк/чужой |
+| вызовы ачивок → `GW_RESULT_NO_LAUNCHER` | игру ни разу не запускал лаунчер — реестр установок пуст; нормальный режим |
 | `GW_Init` → `INTERNAL_ERROR` | нет прав на запись в `%APPDATA%\GuildWyd\game-sdk` |
 | ачивка не появляется, ошибок нет | `api_name` не совпадает с созданным в GUI → `404 UNKNOWN_ACHIEVEMENT`, событие отброшено |
 | тост без иконки | `icon_path` пока всегда пустой (известное ограничение версии) |

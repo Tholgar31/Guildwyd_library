@@ -1,10 +1,12 @@
 //! GuildWyd Game SDK — C ABI поверх Rust-ядра.
 //!
-//! Контракт (docs/game-sdk-spec.md §5):
-//! - все вызовы неблокирующие, сеть — в фоновом потоке;
-//! - колбэки приходят только из GW_Tick (поток игры);
-//! - игра работает без лаунчера и без сети (офлайн-режим, кэш на диске);
-//! - ни одна функция не даст панике уйти через FFI (catch_unwind).
+//! Целевой контракт версии 0.4.0 (docs/game-sdk-auto-init-spec.md):
+//! - `game_id` не передаётся игрой и не читается из `GW_GAME_ID`;
+//! - сервер возвращает `(game_id, player_id)` по launcher ticket;
+//! - постоянный локальный кэш привязан к игре и пользователю;
+//! - все вызовы неблокирующие, сеть выполняется в фоновом потоке;
+//! - колбэки приходят только из `GW_Tick` на потоке игры;
+//! - игра работает без лаунчера и без сети.
 
 mod cache;
 mod notify;
@@ -13,7 +15,7 @@ mod worker;
 use cache::{Cache, Event};
 use std::ffi::{c_char, CStr, CString};
 use std::sync::{Arc, Mutex, OnceLock};
-use worker::{Command, WorkerHandle};
+use worker::{Command, Identity, SharedState, WorkerHandle};
 
 /// Коды возврата C ABI.
 #[repr(C)]
@@ -27,6 +29,8 @@ pub enum GW_Result {
     InvalidArgument = 2,
     /// Внутренняя ошибка (паника поймана, диск и т.п.).
     InternalError = 3,
+    /// Нет launcher ticket и локально известной идентичности.
+    NoLauncher = 4,
 }
 
 /// Состояние SDK.
@@ -34,11 +38,11 @@ pub enum GW_Result {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
 pub enum GW_State {
-    /// GW_Init не вызывался.
+    /// GW_Init не вызывался или GW_Shutdown уже завершил SDK.
     Uninitialized = 0,
-    /// Лаунчер не запускал игру (нет ticket) — офлайн навсегда в этой сессии.
+    /// Нет активной сессии. Может быть известна только локальная идентичность.
     NoLauncher = 1,
-    /// Ticket был, но сессия не поднялась (сеть/сервер) — кэшируем, синк позже.
+    /// Есть ticket или идентичность, но активной серверной сессии нет.
     Offline = 2,
     /// Сессия активна, события уходят на сервер.
     Online = 3,
@@ -56,9 +60,7 @@ struct CbEntry(GW_AchievementCb, *mut std::ffi::c_void);
 unsafe impl Send for CbEntry {}
 
 struct SdkState {
-    #[allow(dead_code)] // пригодится для per-game статистики/логов
-    game_id: u64,
-    cache: Arc<Cache>,
+    shared: Arc<SharedState>,
     worker: WorkerHandle,
     callback: Option<CbEntry>,
     state: GW_State,
@@ -81,45 +83,69 @@ fn api_base_url() -> String {
     std::env::var("GW_API_URL").unwrap_or_else(|_| "https://guildwyd.ru".to_string())
 }
 
-/// Инициализация. Читает GW_SESSION_TICKET / GW_GAME_ID / GW_BRANCH из окружения
-/// (их выставляет лаунчер). game_id из аргумента приоритетнее env.
+/// Инициализация без game_id.
+///
+/// Читает `GW_SESSION_TICKET` и `GW_BRANCH` из окружения процесса. Сервер по
+/// ticket возвращает `game_id` и `player.id`; SDK сам открывает кэш вида
+/// `games/<game_id>/players/<player_id>/`.
+///
+/// Если ticket отсутствует, SDK пытается восстановить последнюю идентичность
+/// текущего executable из локального `installations.json`.
+///
 /// Никогда не блокирует игру надолго: сеть уходит в фоновый поток.
 #[no_mangle]
-pub extern "C" fn GW_Init(game_id: u64) -> GW_Result {
+pub extern "C" fn GW_Init() -> GW_Result {
     std::panic::catch_unwind(|| {
         if SDK.get().is_some() {
             return GW_Result::Ok; // повторный Init — no-op
-        }
-        let env_game_id = std::env::var("GW_GAME_ID")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok());
-        let game_id = if game_id != 0 { game_id } else { env_game_id.unwrap_or(0) };
-        if game_id == 0 {
-            return GW_Result::InvalidArgument;
         }
 
         let ticket = std::env::var("GW_SESSION_TICKET")
             .ok()
             .filter(|s| !s.is_empty());
         let branch = std::env::var("GW_BRANCH").ok().filter(|s| !s.is_empty());
+        let install_id = Cache::current_install_id();
 
-        let cache = match Cache::open(game_id) {
-            Ok(c) => Arc::new(c),
-            Err(_) => return GW_Result::InternalError,
+        let (identity, cache) = if ticket.is_some() {
+            (Identity::PendingLauncherSession, None)
+        } else if let Some(ref install_id) = install_id {
+            if let Some(record) = Cache::lookup_installation(install_id) {
+                let cache = match Cache::open_user(record.game_id, record.player_id) {
+                    Ok(cache) => Some(Arc::new(cache)),
+                    Err(_) => return GW_Result::InternalError,
+                };
+                (
+                    Identity::KnownLocal {
+                        game_id: record.game_id,
+                        player_id: record.player_id,
+                    },
+                    cache,
+                )
+            } else {
+                (Identity::Unknown, None)
+            }
+        } else {
+            (Identity::Unknown, None)
         };
 
         let initial_state = if ticket.is_some() {
-            GW_State::Offline // сессия поднимется в worker — станет Online
+            GW_State::Offline
         } else {
             GW_State::NoLauncher
         };
 
-        let worker = worker::spawn(game_id, ticket, branch, api_base_url(), cache.clone());
+        let worker = worker::spawn(
+            identity,
+            ticket,
+            branch,
+            api_base_url(),
+            install_id,
+            cache,
+        );
         let cb = pending_cb().lock().unwrap().take();
 
         let state = SdkState {
-            game_id,
-            cache,
+            shared: worker.shared.clone(),
             worker,
             callback: cb,
             state: initial_state,
@@ -130,7 +156,7 @@ pub extern "C" fn GW_Init(game_id: u64) -> GW_Result {
     .unwrap_or(GW_Result::InternalError)
 }
 
-/// Корректное завершение: остановить worker, финальный flush очереди.
+/// Корректное завершение: остановить worker, короткий best-effort flush.
 #[no_mangle]
 pub extern "C" fn GW_Shutdown() {
     let _ = std::panic::catch_unwind(|| {
@@ -152,13 +178,22 @@ pub extern "C" fn GW_Tick() {
         let Some(m) = SDK.get() else { return };
         let mut st = m.lock().unwrap();
 
-        // Обновляем состояние из worker
-        if st.state != GW_State::NoLauncher {
-            let online = *st.worker.online.lock().unwrap();
-            st.state = if online { GW_State::Online } else { GW_State::Offline };
-        }
+        // Публичное состояние выводится из внутренней identity-модели.
+        let identity = st.shared.core.lock().unwrap().identity.clone();
+        let online = *st.shared.online.lock().unwrap();
+        st.state = match identity {
+            Identity::Unknown | Identity::KnownLocal { .. } => GW_State::NoLauncher,
+            Identity::PendingLauncherSession => GW_State::Offline,
+            Identity::ActiveSession { .. } => {
+                if online {
+                    GW_State::Online
+                } else {
+                    GW_State::Offline
+                }
+            }
+        };
 
-        let notifs: Vec<_> = st.worker.notifications.lock().unwrap().drain(..).collect();
+        let notifs: Vec<_> = st.shared.notifications.lock().unwrap().drain(..).collect();
         if let Some(CbEntry(cb, user)) = &st.callback {
             if let Some(f) = cb {
                 for n in notifs {
@@ -183,19 +218,19 @@ pub extern "C" fn GW_GetState() -> GW_State {
     .unwrap_or(GW_State::Uninitialized)
 }
 
-/// Установлен ли DLC (по данным лаунчера/сервера; в офлайне — кэш).
+/// Установлен ли DLC (по данным сервера; в офлайне — кэш известной идентичности).
 #[no_mangle]
 pub extern "C" fn GW_IsDlcInstalled(dlc_id: u64) -> bool {
     std::panic::catch_unwind(|| {
         SDK.get()
-            .map(|m| m.lock().unwrap().worker.dlc.lock().unwrap().contains(&dlc_id))
+            .map(|m| m.lock().unwrap().shared.dlc.lock().unwrap().contains(&dlc_id))
             .unwrap_or(false)
     })
     .unwrap_or(false)
 }
 
-/// Разблокировать ачивку. Неблокирующе: событие в очередь + на диск,
-/// отправка — фоновым потоком. Колбэк придёт в GW_Tick после подтверждения.
+/// Разблокировать ачивку. Неблокирующе: событие в очередь, отправка — фоном.
+/// Колбэк и тост приходят только после подтверждения сервером.
 #[no_mangle]
 pub extern "C" fn GW_UnlockAchievement(api_name: *const c_char) -> GW_Result {
     enqueue_achievement(api_name, None)
@@ -224,31 +259,6 @@ fn enqueue_achievement(api_name: *const c_char, progress: Option<u32>) -> GW_Res
         let Some(m) = SDK.get() else { return GW_Result::NotInitialized };
         let st = m.lock().unwrap();
 
-        // Тост платформы: сообщаем лаунчеру о разблокировке сразу, не дожидаясь
-        // ответа сервера. Для прогрессной ачивки — когда локально достигнут
-        // max_progress из закэшированных определений.
-        let def = st
-            .cache
-            .load_achievements()
-            .into_iter()
-            .find(|d| d.api_name == name);
-        let unlocked_now = match progress {
-            None => true,
-            Some(p) => def
-                .as_ref()
-                .and_then(|d| d.max_progress)
-                .map(|max| p >= max)
-                .unwrap_or(false),
-        };
-        if unlocked_now {
-            let title = def
-                .as_ref()
-                .map(|d| d.title.clone())
-                .unwrap_or_else(|| name.clone());
-            let icon = def.as_ref().and_then(|d| d.icon_url.clone());
-            notify::unlock_event(&name, &title, icon.as_deref());
-        }
-
         let ev = match progress {
             None => Event::Unlock {
                 api_name: name,
@@ -260,12 +270,33 @@ fn enqueue_achievement(api_name: *const c_char, progress: Option<u32>) -> GW_Res
                 at: cache::now_iso8601(),
             },
         };
-        // Сначала на диск (пережить краш), потом просим worker слить.
-        if st.cache.push_event(&ev).is_err() {
-            return GW_Result::InternalError;
+
+        let result = {
+            let mut core = st.shared.core.lock().unwrap();
+            match core.identity {
+                Identity::Unknown => GW_Result::NoLauncher,
+                Identity::PendingLauncherSession => {
+                    // До ответа сервера player_id неизвестен. Поэтому событие
+                    // живёт только в памяти процесса и не записывается в общий файл.
+                    core.pending_events.push(ev);
+                    GW_Result::Ok
+                }
+                Identity::KnownLocal { .. } | Identity::ActiveSession { .. } => {
+                    let Some(cache) = &core.cache else {
+                        return GW_Result::InternalError;
+                    };
+                    if cache.push_event(&ev).is_err() {
+                        return GW_Result::InternalError;
+                    }
+                    GW_Result::Ok
+                }
+            }
+        };
+
+        if result == GW_Result::Ok {
+            let _ = st.worker.tx.send(Command::Flush);
         }
-        let _ = st.worker.tx.send(Command::Flush);
-        GW_Result::Ok
+        result
     })
     .unwrap_or(GW_Result::InternalError)
 }

@@ -15,6 +15,7 @@ namespace GWResult
 	static constexpr int32 NotInitialized = 1;
 	static constexpr int32 InvalidArgument = 2;
 	static constexpr int32 InternalError = 3;
+	static constexpr int32 NoLauncher = 4;
 }
 
 // Колбэк DLL вызывает с raw-указателями на временные строки — копируем сразу.
@@ -52,13 +53,13 @@ void UGuildWydSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 	Exports.SetCallback(reinterpret_cast<void*>(&UGuildWydSubsystem::OnNativeAchievement), this);
 
-	// game_id = 0 → id придёт из env GW_GAME_ID (выставляет лаунчер GuildWyd).
-	const int32 R = Exports.Init(0);
-	if (R != GWResult::Ok && R != GWResult::InvalidArgument)
+	// game_id не задаётся: идентичность приходит из env GW_SESSION_TICKET
+	// (его выставляет лаунчер GuildWyd) или восстанавливается по реестру установок.
+	const int32 R = Exports.Init();
+	if (R != GWResult::Ok)
 	{
 		UE_LOG(LogGuildWyd, Warning, TEXT("GW_Init: код %d"), R);
 	}
-	// InvalidArgument — запуск без лаунчера (GW_GAME_ID отсутствует): норма, SDK просто выключен.
 
 	// GW_Tick зовём из Ticker — на game thread, каждый кадр.
 	TickerHandle = FTSTicker::GetCoreTicker().AddTicker(

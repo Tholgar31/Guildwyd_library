@@ -88,7 +88,7 @@ private:
 	// Разрешённые экспорты DLL (все 8 из gw_sdk.h). nullptr, если DLL не загрузилась.
 	struct FExports
 	{
-		typedef int32  (*InitFn)(uint64);
+		typedef int32  (*InitFn)();
 		typedef void   (*ShutdownFn)();
 		typedef void   (*TickFn)();
 		typedef int32  (*GetStateFn)();

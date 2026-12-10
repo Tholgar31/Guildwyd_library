@@ -13,10 +13,6 @@ namespace GuildWyd
     {
         static GuildWydManager _instance;
 
-        [Header("Для сборок под лаунчер оставьте 0 — id даст env GW_GAME_ID")]
-        [Tooltip("0 = game_id придёт от лаунчера. Явный id — только для локальной отладки без лаунчера.")]
-        public ulong gameId = 0;
-
         [Header("Отладка")]
         public bool logStateChanges = true;
 
@@ -37,10 +33,11 @@ namespace GuildWyd
 
             SDK.SetAchievementCallback(a => OnAchievementUnlocked?.Invoke(a));
 
-            var r = SDK.Init(gameId);
-            if (r != SDK.Result.Ok && r != SDK.Result.InvalidArgument)
+            var r = SDK.Init();
+            if (r != SDK.Result.Ok)
                 Debug.LogWarning($"[GuildWyd] GW_Init: {r}");
-            // InvalidArgument — нет game_id (запуск без лаунчера): норма, SDK просто выключен.
+            // game_id не задаётся: идентичность приходит от лаунчера
+            // (GW_SESSION_TICKET) или восстанавливается из реестра установок.
         }
 
         void Update()

@@ -2,7 +2,7 @@
 
 Нативная библиотека для встраивания в игры на платформе **GuildWyd** — аналог Steamworks DLL, но для GuildWyd.
 
-Одна DLL + один заголовок — и ваша игра умеет в **ачивки, прогресс по прогрессным ачивкам и проверку DLC** с автоматическим показом уведомлений игроку.
+Одна DLL + один заголовок — и ваша игра умеет в **ачивки, прогресс по прогрессным ачивкам и проверку DLC** с автоматическим показом уведомлений игроку. Игре **не нужно знать `game_id`** — SDK получает идентичность сам (см. [спецификацию auto-init](docs/game-sdk-auto-init-spec.md)).
 
 - Платформа: **Windows x64** (C ABI, подходит для C, C++, Rust, C# и любого движка, умеющего загружать DLL)
 - Лицензия: [Apache-2.0](LICENSE)
@@ -49,7 +49,7 @@ DLL самодостаточна: статические зависимости,
 #include <stdio.h>
 #include "gw_sdk.h"
 
-typedef enum GW_Result (__cdecl *pfn_Init)(uint64_t);
+typedef enum GW_Result (__cdecl *pfn_Init)(void);
 typedef enum GW_Result (__cdecl *pfn_Unlock)(const char *);
 typedef void (__cdecl *pfn_Tick)(void);
 typedef void (__cdecl *pfn_Shutdown)(void);
@@ -69,7 +69,7 @@ int main(void) {
     pfn_Shutdown GW_Shutdown_p= (pfn_Shutdown)GetProcAddress(dll, "GW_Shutdown");
 
     GW_SetAchievementCallback_p(on_unlock);   // см. полный пример ниже
-    if (GW_Init_p(0) != GW_RESULT_OK) return 0;  // 0 = game_id даст лаунчер
+    if (GW_Init_p() != GW_RESULT_OK) return 0;  // game_id не нужен — см. ниже
 
     GW_Unlock_p("start_game");   // «игра запущена» — событие ушло в очередь
 
@@ -98,7 +98,7 @@ int main(void) {
 ### Жизненный цикл (запомнить 4 строки)
 
 ```c
-GW_Init(0);                  // старт игры, один раз за процесс; 0 = id от лаунчера
+GW_Init();                   // старт игры, один раз за процесс — без аргументов
 GW_Tick();                   // каждый кадр или раз в секунду — колбэки приходят сюда
 GW_UnlockAchievement("..."); // по игровым событиям, откуда угодно — неблокирующе
 GW_Shutdown();               // выход из игры
@@ -111,17 +111,16 @@ GW_Shutdown();               // выход из игры
 | Переменная | Кто выставляет | Зачем |
 |---|---|---|
 | `GW_SESSION_TICKET` | лаунчер | одноразовый тикет сессии игрока |
-| `GW_GAME_ID` | лаунчер | id игры в каталоге |
 | `GW_BRANCH` | лаунчер | ветка сборки (`master` и т.д.) |
 
-Запуск без этих переменных = офлайн-режим, игра работает как обычно.
+SDK обменивает тикет на сервере и получает `game_id` и `player_id` сам — **игра ни при каких условиях не передаёт id вручную**. Без тикета SDK восстанавливает последнюю известную идентичность текущего exe из локального реестра установок; если игру ни разу не запускал лаунчер, вызовы ачивок вернут `GW_RESULT_NO_LAUNCHER` — игра работает как обычно.
 
 ---
 
 ## Возможности API (всего 8 функций)
 
 ```c
-enum GW_Result GW_Init(uint64_t game_id);               // инициализация
+enum GW_Result GW_Init(void);                            // инициализация
 void            GW_Shutdown(void);                       // финальный flush
 void            GW_Tick(void);                           // доставка колбэков на поток игры
 enum GW_State   GW_GetState(void);                       // Online / Offline / NoLauncher
@@ -131,7 +130,7 @@ enum GW_Result  GW_SetAchievementProgress(const char *api, uint32_t progress);
 void            GW_SetAchievementCallback(GW_AchievementCb cb, void *user);
 ```
 
-Полный C-заголовок с комментариями — [`gw_sdk.h`](gw_sdk.h). Протокол, очередь, ретраи, состояния — в **[спецификации](docs/game-sdk-spec.md)**.
+Полный C-заголовок с комментариями — [`gw_sdk.h`](gw_sdk.h). Протокол auto-init, очередь, ретраи, состояния — в **[спецификации auto-init](docs/game-sdk-auto-init-spec.md)**.
 
 ---
 

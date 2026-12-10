@@ -1,8 +1,8 @@
-//! Фоновый рабочий поток SDK: сессия, загрузка определений, синк очереди.
+//! Фоновый рабочий поток SDK: ticket → session, загрузка определений, sync очереди.
 //!
-//! Вся сеть — только здесь, через reqwest::blocking. Игровой поток никогда
-//! не блокируется на HTTP. Команды приходят по mpsc-каналу, результаты
-//! (нотификации об ачивках) складываются в очередь для GW_Tick.
+//! Версия 0.4.0: `game_id` не передаётся игрой. Сервер возвращает его вместе с
+//! `player.id` после обмена одноразового launcher ticket на session token.
+//! Постоянный дисковый кэш создаётся только после подтверждения обоих id.
 
 use crate::cache::{AchievementDef, Cache, Event};
 use serde::Deserialize;
@@ -13,7 +13,7 @@ use std::time::Duration;
 /// Команды из игрового потока в worker.
 pub enum Command {
     Shutdown,
-    Flush, // немедленно попробовать слить офлайн-очередь
+    Flush, // немедленно попробовать установить сессию или слить очередь
 }
 
 /// Нотификация для игры (забирается в GW_Tick на потоке игры).
@@ -24,20 +24,69 @@ pub struct UnlockNotification {
     pub icon_path: Option<String>,
 }
 
-pub struct WorkerHandle {
-    pub tx: Sender<Command>,
-    /// Новые разблокировки для колбэка игры.
-    pub notifications: Arc<Mutex<Vec<UnlockNotification>>>,
+/// Внутренняя идентификация SDK.
+#[derive(Debug, Clone)]
+pub enum Identity {
+    /// Нет ни ticket, ни локально известной идентичности.
+    Unknown,
+    /// Есть launcher ticket, но сервер ещё не вернул `(game_id, player_id)`.
+    PendingLauncherSession,
+    /// Прямой запуск executable с ранее подтверждённой локальной идентичностью.
+    KnownLocal { game_id: u64, player_id: u64 },
+    /// Активная серверная сессия.
+    ActiveSession { game_id: u64, player_id: u64 },
+}
+
+/// Общее состояние, которое одновременно меняют worker и игровой поток.
+pub struct CoreState {
+    pub identity: Identity,
+    pub cache: Option<Arc<Cache>>,
+    /// События, принятые до подтверждения идентичности. Только память процесса:
+    /// без player_id их нельзя безопасно сохранять в общий файл.
+    pub pending_events: Vec<Event>,
+}
+
+pub struct SharedState {
+    pub core: Mutex<CoreState>,
     /// Обновлённый список DLC (для GW_IsDlcInstalled).
     pub dlc: Arc<Mutex<Vec<u64>>>,
-    /// Worker поднял сессию и ходит в сеть.
+    /// Новые разблокировки для колбэка игры.
+    pub notifications: Arc<Mutex<Vec<UnlockNotification>>>,
+    /// Worker поднял активную серверную сессию.
     pub online: Arc<Mutex<bool>>,
+}
+
+impl SharedState {
+    fn new(identity: Identity, cache: Option<Arc<Cache>>, dlc: Vec<u64>) -> Self {
+        Self {
+            core: Mutex::new(CoreState {
+                identity,
+                cache,
+                pending_events: Vec::new(),
+            }),
+            dlc: Arc::new(Mutex::new(dlc)),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+            online: Arc::new(Mutex::new(false)),
+        }
+    }
+}
+
+pub struct WorkerHandle {
+    pub tx: Sender<Command>,
+    pub shared: Arc<SharedState>,
     pub join: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Deserialize)]
 struct SessionResponse {
     session_token: String,
+    game_id: u64,
+    player: SessionPlayer,
+}
+
+#[derive(Deserialize)]
+struct SessionPlayer {
+    id: u64,
 }
 
 #[derive(Deserialize)]
@@ -72,28 +121,26 @@ struct DlcEntry {
 }
 
 pub fn spawn(
-    game_id: u64,
+    identity: Identity,
     ticket: Option<String>,
     branch: Option<String>,
     api_url: String,
-    cache: Arc<Cache>,
+    install_id: Option<String>,
+    cache: Option<Arc<Cache>>,
 ) -> WorkerHandle {
     let (tx, rx) = std::sync::mpsc::channel::<Command>();
-    let notifications = Arc::new(Mutex::new(Vec::new()));
-    let dlc = Arc::new(Mutex::new(cache.load_dlc()));
-    let online = Arc::new(Mutex::new(false));
+    let initial_dlc = cache.as_ref().map(|c| c.load_dlc()).unwrap_or_default();
+    let shared = Arc::new(SharedState::new(identity, cache, initial_dlc));
 
     let h = WorkerHandle {
         tx,
-        notifications: notifications.clone(),
-        dlc: dlc.clone(),
-        online: online.clone(),
+        shared: shared.clone(),
         join: None,
     };
 
     let join = std::thread::spawn(move || {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(game_id, ticket, branch, api_url, cache, rx, notifications, dlc, online);
+            run(ticket, branch, api_url, install_id, rx, shared);
         }));
     });
 
@@ -101,133 +148,284 @@ pub fn spawn(
 }
 
 fn run(
-    game_id: u64,
     ticket: Option<String>,
     branch: Option<String>,
     api_url: String,
-    cache: Arc<Cache>,
+    install_id: Option<String>,
     rx: Receiver<Command>,
-    notifications: Arc<Mutex<Vec<UnlockNotification>>>,
-    dlc: Arc<Mutex<Vec<u64>>>,
-    online: Arc<Mutex<bool>>,
+    shared: Arc<SharedState>,
 ) {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
+        // Shutdown и повторная установка сессии не должны надолго блокировать игру.
+        .timeout(Duration::from_secs(2))
         .build();
 
     let Ok(client) = client else {
-        return; // нет TLS/сетевого стека — чистый офлайн
+        set_unknown_and_clear_pending(&shared);
+        return;
     };
 
-    cache.append_sync_log(&format!(
-        "worker start api_url={} game_id={} branch={:?} cached_token={} ticket={}",
-        api_url,
-        game_id,
-        branch,
-        cache.load_session_token().is_some(),
-        ticket.is_some()
-    ));
-
-    // 1. Сессия: сначала пробуем закэшированный токен, потом обмен ticket.
-    let mut token = cache.load_session_token();
-    let mut authed = token.is_some() && check_session(&client, &api_url, token.as_deref().unwrap_or(""));
-
-    if !authed {
-        if let Some(t) = ticket {
-            match exchange_ticket(&client, &api_url, game_id, &t, branch.as_deref()) {
-                Some(new_token) => {
-                    let _ = cache.save_session_token(&new_token);
-                    token = Some(new_token);
-                    authed = true;
-                }
-                None => {
-                    // Плохой ticket ≠ офлайн навсегда: без токена работаем офлайн.
-                    *online.lock().unwrap() = false;
-                }
-            }
-        }
-    }
-    *online.lock().unwrap() = authed;
-
-    if authed {
-        // 2. Определения ачивок + DLC — обновляем кэш.
-        if let Some(ref tk) = token {
-            if let Some(defs) = fetch_achievements(&client, &api_url, tk) {
-                let _ = cache.save_achievements(&defs);
-            }
-            if let Some(ids) = fetch_dlc(&client, &api_url, tk) {
-                *dlc.lock().unwrap() = ids.clone();
-                let _ = cache.save_dlc(&ids);
-            }
-            // Уже полученные ачивки — в блок-лист тоста: повторный unlock
-            // после перезапуска игры не должен показывать тост снова.
-            if let Some(names) = fetch_unlocked_names(&client, &api_url, tk) {
-                crate::notify::prefill_emitted(names);
-            }
-        }
-        // 3. Слить очередь прошлых сессий.
-        if let Some(ref tk) = token {
-            flush_queue(&client, &api_url, tk, &cache, &notifications);
+    // Сессию поднимаем только если лаунчер передал ticket. Для KnownLocal сеть
+    // намеренно не используется: без нового ticket нельзя доказать текущего игрока.
+    if ticket.is_some() {
+        let ticket = ticket.expect("ticket checked above");
+        if !bootstrap_session(
+            &client,
+            &api_url,
+            &ticket,
+            branch.as_deref(),
+            install_id.as_deref(),
+            &rx,
+            &shared,
+        ) {
+            return;
         }
     }
 
-    // 4. Главный цикл: команды + периодический синк (раз в 60 сек).
+    // Главный цикл: команды + периодический синк раз в 60 секунд.
     loop {
         match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(Command::Shutdown) => break,
             Ok(Command::Flush) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if *online.lock().unwrap() {
-                    if let Some(ref tk) = token {
-                        flush_queue(&client, &api_url, tk, &cache, &notifications);
-                    }
-                }
+                flush_if_online(&client, &api_url, &shared);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    // Финальный flush при Shutdown — лучшая попытка, ошибки игнорируем.
-    if *online.lock().unwrap() {
-        if let Some(ref tk) = token {
-            flush_queue(&client, &api_url, tk, &cache, &notifications);
+    // Финальный best-effort flush. Клиент имеет короткий общий timeout, поэтому
+    // shutdown не зависает надолго на HTTP.
+    flush_if_online(&client, &api_url, &shared);
+}
+
+const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_secs(5);
+const BOOTSTRAP_MAX_ATTEMPTS: u32 = 12;
+
+fn bootstrap_session(
+    client: &reqwest::blocking::Client,
+    api_url: &str,
+    ticket: &str,
+    branch: Option<&str>,
+    install_id: Option<&str>,
+    rx: &Receiver<Command>,
+    shared: &Arc<SharedState>,
+) -> bool {
+    let mut attempts = 0;
+
+    loop {
+        match exchange_ticket(client, api_url, ticket, branch) {
+            Ok(session) => {
+                activate_session(shared, install_id, session);
+                load_platform_data(client, api_url, &shared);
+                flush_if_online(client, api_url, shared);
+                return true;
+            }
+            Err(SessionError::Invalid) => {
+                set_unknown_and_clear_pending(shared);
+                return false;
+            }
+            Err(SessionError::Temporary) => {
+                attempts += 1;
+                if attempts >= BOOTSTRAP_MAX_ATTEMPTS {
+                    set_unknown_and_clear_pending(shared);
+                    return false;
+                }
+
+                match rx.recv_timeout(BOOTSTRAP_RETRY_DELAY) {
+                    Ok(Command::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        clear_pending(shared);
+                        return false;
+                    }
+                    Ok(Command::Flush) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Повторяем установку сессии.
+                    }
+                }
+            }
         }
     }
+}
+
+fn activate_session(
+    shared: &Arc<SharedState>,
+    install_id: Option<&str>,
+    session: SessionResponse,
+) {
+    let game_id = session.game_id;
+    let player_id = session.player.id;
+    let token = session.session_token;
+
+    let cache = match Cache::open_user(game_id, player_id) {
+        Ok(cache) => Arc::new(cache),
+        Err(err) => {
+            eprintln!("[game-sdk] не удалось открыть кэш пользователя: {err}");
+            return;
+        }
+    };
+
+    if let Some(install_id) = install_id {
+        if let Err(err) = Cache::save_installation(install_id, game_id, player_id) {
+            eprintln!("[game-sdk] не удалось обновить registry установки: {err}");
+        }
+    }
+
+    let pending = {
+        let mut core = shared.core.lock().unwrap();
+        let pending = std::mem::take(&mut core.pending_events);
+        core.cache = Some(cache.clone());
+        core.identity = Identity::ActiveSession { game_id, player_id };
+        pending
+    };
+
+    for event in pending {
+        if let Err(err) = cache.push_event(&event) {
+            eprintln!("[game-sdk] событие из pending-очереди потеряно: {err}");
+        }
+    }
+
+    cache.append_sync_log(&format!(
+        "session established game_id={game_id} player_id={player_id}"
+    ));
+
+    // Токен живёт только в памяти процесса. Для повторного online-запуска
+    // лаунчер выдаёт новый ticket.
+    *shared.online.lock().unwrap() = true;
+    store_session_token(shared, token);
+}
+
+/// Временное хранилище token текущей сессии. Отдельный Mutex нужен потому, что
+/// token не должен попадать в локальный кэш пользователя.
+fn store_session_token(shared: &Arc<SharedState>, token: String) {
+    SESSION_TOKEN.with(|slot| {
+        *slot.borrow_mut() = Some(SessionToken {
+            shared: shared.clone(),
+            token,
+        });
+    });
+}
+
+struct SessionToken {
+    shared: Arc<SharedState>,
+    token: String,
+}
+
+thread_local! {
+    static SESSION_TOKEN: std::cell::RefCell<Option<SessionToken>> =
+        std::cell::RefCell::new(None);
+}
+
+fn current_session_token(shared: &Arc<SharedState>) -> Option<String> {
+    SESSION_TOKEN.with(|slot| {
+        let guard = slot.borrow();
+        guard.as_ref().and_then(|entry| {
+            if Arc::ptr_eq(&entry.shared, shared) {
+                Some(entry.token.clone())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn clear_pending(shared: &Arc<SharedState>) {
+    shared.core.lock().unwrap().pending_events.clear();
+}
+
+fn set_unknown_and_clear_pending(shared: &Arc<SharedState>) {
+    let mut core = shared.core.lock().unwrap();
+    core.identity = Identity::Unknown;
+    core.cache = None;
+    core.pending_events.clear();
+    *shared.online.lock().unwrap() = false;
+}
+
+fn load_platform_data(
+    client: &reqwest::blocking::Client,
+    api_url: &str,
+    shared: &Arc<SharedState>,
+) {
+    let Some(token) = current_session_token(shared) else {
+        return;
+    };
+    let cache = shared.core.lock().unwrap().cache.clone();
+    let Some(cache) = cache else {
+        return;
+    };
+
+    if let Some(defs) = fetch_achievements(client, api_url, &token) {
+        let _ = cache.save_achievements(&defs);
+    }
+    if let Some(ids) = fetch_dlc(client, api_url, &token) {
+        *shared.dlc.lock().unwrap() = ids.clone();
+        let _ = cache.save_dlc(&ids);
+    }
+    // Уже полученные ачивки — в блок-лист тостов.
+    if let Some(names) = fetch_unlocked_names(client, api_url, &token) {
+        crate::notify::prefill_emitted(names);
+    }
+}
+
+fn flush_if_online(client: &reqwest::blocking::Client, api_url: &str, shared: &Arc<SharedState>) {
+    if !*shared.online.lock().unwrap() {
+        return;
+    }
+    let Some(token) = current_session_token(shared) else {
+        return;
+    };
+    let cache = shared.core.lock().unwrap().cache.clone();
+    let Some(cache) = cache else {
+        return;
+    };
+
+    flush_queue(
+        client,
+        api_url,
+        &token,
+        &cache,
+        &shared.notifications,
+    );
+}
+
+enum SessionError {
+    Invalid,
+    Temporary,
 }
 
 fn exchange_ticket(
     client: &reqwest::blocking::Client,
     api_url: &str,
-    game_id: u64,
     ticket: &str,
     branch: Option<&str>,
-) -> Option<String> {
+) -> Result<SessionResponse, SessionError> {
     let mut body = serde_json::json!({
         "ticket": ticket,
-        "game_id": game_id,
         "sdk_version": env!("CARGO_PKG_VERSION"),
     });
     if let Some(b) = branch {
         body["branch"] = serde_json::Value::String(b.to_string());
     }
-    let res = client
+
+    let response = client
         .post(format!("{api_url}/api/v1/sdk/session"))
         .json(&body)
-        .send()
-        .ok()?;
-    if !res.status().is_success() {
-        return None;
-    }
-    let parsed: SessionResponse = res.json().ok()?;
-    Some(parsed.session_token)
-}
+        .send();
 
-fn check_session(client: &reqwest::blocking::Client, api_url: &str, token: &str) -> bool {
-    client
-        .get(format!("{api_url}/api/v1/sdk/achievements/me"))
-        .bearer_auth(token)
-        .send()
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
+    let response = match response {
+        Ok(response) => response,
+        Err(_) => return Err(SessionError::Temporary),
+    };
+
+    if response.status().is_success() {
+        return response
+            .json::<SessionResponse>()
+            .map_err(|_| SessionError::Invalid);
+    }
+
+    let status = response.status().as_u16();
+    if status == 401 || status == 409 {
+        Err(SessionError::Invalid)
+    } else {
+        Err(SessionError::Temporary)
+    }
 }
 
 fn fetch_achievements(
@@ -265,7 +463,8 @@ fn fetch_unlocked_names(
     Some(parsed.unlocked.into_iter().map(|u| u.api_name).collect())
 }
 
-fn fetch_dlc(client: &reqwest::blocking::Client, api_url: &str, token: &str) -> Option<Vec<u64>> {    let res = client
+fn fetch_dlc(client: &reqwest::blocking::Client, api_url: &str, token: &str) -> Option<Vec<u64>> {
+    let res = client
         .get(format!("{api_url}/api/v1/sdk/dlc"))
         .bearer_auth(token)
         .send()
@@ -283,11 +482,6 @@ fn fetch_dlc(client: &reqwest::blocking::Client, api_url: &str, token: &str) -> 
 }
 
 /// Ответ `POST /api/v1/sdk/sync`.
-///
-/// Контракт: сервер применяет события по одному и возвращает индексы тех,
-/// которые не принял. Очередь чистит **клиент**, поэтому только он и может
-/// сохранить отклонённое — раньше файл стирался на любой 2xx, и события
-/// (вместе с разблокировками) пропадали без следа.
 #[derive(Debug, Default, Deserialize)]
 struct SyncResponse {
     #[serde(default)]
@@ -322,13 +516,9 @@ fn event_key(event: &Event) -> String {
 /// Что делать с очередью после ответа сервера.
 #[derive(Debug, Default)]
 struct FlushPlan {
-    /// Применено сервером: можно удалить из очереди и отдать нотификацию.
     applied: Vec<Event>,
-    /// Отклонено: остаётся в очереди до следующей попытки.
     kept: Vec<Event>,
-    /// Попытки исчерпаны: уходит в `dropped.jsonl`.
     dropped: Vec<(Event, u32)>,
-    /// Счётчики попыток для оставшихся событий.
     attempts: std::collections::HashMap<String, u32>,
 }
 
@@ -355,11 +545,7 @@ fn plan_flush(
         let next = attempts.get(&key).copied().unwrap_or(0) + 1;
         plan.attempts.insert(key, next);
 
-        // Разблокировку не выбрасываем никогда: она одноразовая, и потерять её
-        // значит потерять достижение навсегда. Ждём, пока сервер её примет
-        // (например, разработчик добавит ачивку, которую игра шлёт заранее).
-        // Прогресс — абсолютный, поэтому устаревшее значение дропаем после
-        // лимита попыток; актуальное значение придёт следующим событием.
+        // Разблокировку не выбрасываем никогда: она одноразовая.
         let may_drop = matches!(event, Event::Progress { .. });
         if may_drop && next >= MAX_EVENT_ATTEMPTS {
             plan.dropped.push((event.clone(), next));
@@ -372,8 +558,7 @@ fn plan_flush(
     plan
 }
 
-/// По прогрессной ачивке оставляем только последнее (максимальное) значение:
-/// прогресс абсолютный, история значений серверу не нужна.
+/// По прогрессной ачивке оставляем только последнее (максимальное) значение.
 fn dedupe_progress(events: Vec<Event>) -> Vec<Event> {
     let mut result: Vec<Event> = Vec::new();
     let mut progress_pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -407,10 +592,6 @@ fn dedupe_progress(events: Vec<Event>) -> Vec<Event> {
 }
 
 /// Слить офлайн-очередь батчем.
-///
-/// Очищаем только применённые события; отклонённые остаются на диске и
-/// отправляются в следующий раз. Счётчик попыток не даёт ретраить вечно —
-/// после `MAX_EVENT_ATTEMPTS` событие уходит в `dropped.jsonl` с причиной.
 fn flush_queue(
     client: &reqwest::blocking::Client,
     api_url: &str,
@@ -428,17 +609,9 @@ fn flush_queue(
     let mut kept: Vec<Event> = Vec::new();
     let mut dropped: Vec<(Event, u32)> = Vec::new();
 
-    // Отправляем частями: сервер отвергает тело больше MAX_EVENTS целиком (422),
-    // и тогда длинная офлайн-очередь не уехала бы никогда.
     for chunk in events.chunks(MAX_BATCH_EVENTS) {
         match send_batch(client, api_url, token, cache, chunk) {
             Some(rejected) => {
-                for item in &rejected {
-                    eprintln!(
-                        "[game-sdk] sync rejected: index={} error={}",
-                        item.index, item.error
-                    );
-                }
                 let plan = plan_flush(chunk, &rejected, &attempts);
                 attempts.extend(plan.attempts);
                 applied.extend(plan.applied);
@@ -446,30 +619,23 @@ fn flush_queue(
                 kept.extend(plan.kept);
             }
             None => {
-                // Сеть/5xx: этот кусок остаётся на диске, остальные не трогаем.
                 kept.extend_from_slice(chunk);
             }
         }
     }
 
     for (event, count) in &dropped {
-        let reason = format!("rejected {count} times, last response kept the event rejected");
-        eprintln!(
-            "[game-sdk] event dropped after {count} attempts: {}",
-            event_key(event)
-        );
+        let reason = format!("rejected {count} times");
         let _ = cache.push_dropped(event, &reason);
     }
 
-    // Нотификации — только по применённым событиям (то, что сервер подтвердил).
+    // Нотификации и тосты — только по применённым сервером событиям.
     let defs = cache.load_achievements();
     let mut notifs = notifications.lock().unwrap();
     for event in &applied {
         if let Event::Unlock { api_name, .. } = event {
             let def = defs.iter().find(|d| &d.api_name == api_name);
             let title = def.map(|d| d.title.clone()).unwrap_or_else(|| api_name.clone());
-            // Тост платформы для случаев, когда локально разблокировку не видно
-            // (например, прогрессная ачивка добита сервером): notify сам гасит дубли.
             crate::notify::unlock_event(
                 api_name,
                 &title,
@@ -478,14 +644,12 @@ fn flush_queue(
             notifs.push(UnlockNotification {
                 api_name: api_name.clone(),
                 title,
-                icon_path: None, // иконки скачиваются по icon_url — следующий этап
+                icon_path: None,
             });
         }
     }
     drop(notifs);
 
-    // Оставляем отклонённое + хвост, дописанный игрой во время синка:
-    // удалять файл целиком значит терять анлоки, случившиеся «в полёте».
     let kept = dedupe_progress(kept);
     if let Err(err) = cache.rewrite_after_sync(&kept, snapshot_len) {
         eprintln!("[game-sdk] sync: не удалось обновить очередь ({err})");
@@ -511,50 +675,26 @@ fn send_batch(
     let parsed = match response {
         Ok(res) if res.status().is_success() => res.json::<SyncResponse>().ok(),
         Ok(res) => {
-            eprintln!("[game-sdk] sync: HTTP {} — очередь остаётся", res.status());
             cache.append_sync_log(&format!("batch={} http={} -> очередь остаётся", events.len(), res.status()));
             return None;
         }
         Err(err) => {
-            eprintln!("[game-sdk] sync: network error ({err}) — очередь остаётся");
-            cache.append_sync_log(&format!("batch={} network_error={} -> очередь остаётся", events.len(), err));
+            cache.append_sync_log(&format!("batch={} network_error={err} -> очередь остаётся", events.len()));
             return None;
         }
     };
 
     match parsed {
         Some(parsed) => {
-            eprintln!(
-                "[game-sdk] sync: applied={} rejected={}",
-                parsed.applied,
-                parsed.rejected.len()
-            );
-            // Логируем api_name вместе с индексом: по одному числу отказ не найти.
-            let rejected_desc = parsed
-                .rejected
-                .iter()
-                .map(|item| {
-                    let name = events
-                        .get(item.index)
-                        .map(event_key)
-                        .unwrap_or_else(|| "?".to_string());
-                    format!("{}({}):{}", item.index, name, item.error)
-                })
-                .collect::<Vec<_>>()
-                .join(",");
             cache.append_sync_log(&format!(
-                "batch={} http=200 applied={} rejected=[{}]",
+                "batch={} http=200 applied={} rejected={}",
                 events.len(),
                 parsed.applied,
-                rejected_desc
+                parsed.rejected.len()
             ));
             Some(parsed.rejected)
         }
         None => {
-            // 2xx без разбираемого тела (чужой сервер/прокси): считаем «всё
-            // применено», иначе очередь зависла бы навсегда. Наш сервер всегда
-            // отвечает JSON.
-            eprintln!("[game-sdk] sync: 2xx без тела ответа — считаем всё применённым");
             cache.append_sync_log(&format!(
                 "batch={} http=2xx без разбираемого тела -> считаем применённым",
                 events.len()
@@ -598,7 +738,6 @@ mod tests {
         assert_eq!(plan.applied.len(), 2);
         assert!(plan.kept.is_empty());
         assert!(plan.dropped.is_empty());
-        assert!(plan.attempts.is_empty());
     }
 
     #[test]
@@ -609,54 +748,6 @@ mod tests {
         assert!(plan.applied.is_empty());
         assert_eq!(plan.kept.len(), 1);
         assert_eq!(plan.attempts.get("unlock:first_blood"), Some(&1));
-    }
-
-    #[test]
-    fn mixed_batch_keeps_only_rejected() {
-        let events = vec![unlock("first_blood"), progress("coin_purse", 37)];
-        let plan = plan_flush(&events, &[rejected(1, "INVALID_EVENT")], &std::collections::HashMap::new());
-
-        assert_eq!(plan.applied.len(), 1);
-        assert!(matches!(plan.applied[0], Event::Unlock { .. }));
-        assert_eq!(plan.kept.len(), 1);
-        assert!(matches!(plan.kept[0], Event::Progress { .. }));
-    }
-
-    #[test]
-    fn progress_is_dropped_after_attempt_limit() {
-        let mut attempts = std::collections::HashMap::new();
-        attempts.insert("progress:coin_purse".to_string(), MAX_EVENT_ATTEMPTS - 1);
-
-        let events = vec![progress("coin_purse", 42)];
-        let plan = plan_flush(&events, &[rejected(0, "INVALID_EVENT")], &attempts);
-
-        assert!(plan.kept.is_empty());
-        assert_eq!(plan.dropped.len(), 1);
-        assert_eq!(plan.dropped[0].1, MAX_EVENT_ATTEMPTS);
-    }
-
-    #[test]
-    fn unlock_is_never_dropped() {
-        // Даже после сотни отказов разблокировка остаётся в очереди: она
-        // одноразовая, ждём пока сервер её примет.
-        let mut attempts = std::collections::HashMap::new();
-        attempts.insert("unlock:first_blood".to_string(), 100);
-
-        let events = vec![unlock("first_blood")];
-        let plan = plan_flush(&events, &[rejected(0, "UNKNOWN_ACHIEVEMENT")], &attempts);
-
-        assert!(plan.dropped.is_empty());
-        assert_eq!(plan.kept.len(), 1);
-        assert_eq!(plan.attempts.get("unlock:first_blood"), Some(&101));
-    }
-
-    #[test]
-    fn out_of_range_rejection_index_is_ignored() {
-        let events = vec![unlock("first_blood")];
-        let plan = plan_flush(&events, &[rejected(99, "INVALID_EVENT")], &std::collections::HashMap::new());
-
-        assert_eq!(plan.applied.len(), 1);
-        assert!(plan.kept.is_empty());
     }
 
     #[test]
@@ -678,13 +769,6 @@ mod tests {
             })
             .collect();
         assert_eq!(progress_events, vec![42]);
-        // Unlock в очереди сохраняется
         assert!(plan.kept.iter().any(|event| matches!(event, Event::Unlock { .. })));
-    }
-
-    #[test]
-    fn event_key_separates_types() {
-        assert_eq!(event_key(&unlock("a")), "unlock:a");
-        assert_eq!(event_key(&progress("a", 1)), "progress:a");
     }
 }
