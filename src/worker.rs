@@ -5,15 +5,18 @@
 //! Постоянный дисковый кэш создаётся только после подтверждения обоих id.
 
 use crate::cache::{AchievementDef, Cache, Event};
+use crate::saves::SavesSync;
 use serde::Deserialize;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Команды из игрового потока в worker.
 pub enum Command {
     Shutdown,
     Flush, // немедленно попробовать установить сессию или слить очередь
+    SyncSaves, // GW_SyncSaves: немедленный синк облачных сохранений (спека §3)
 }
 
 /// Нотификация для игры (забирается в GW_Tick на потоке игры).
@@ -54,6 +57,8 @@ pub struct SharedState {
     pub notifications: Arc<Mutex<Vec<UnlockNotification>>>,
     /// Worker поднял активную серверную сессию.
     pub online: Arc<Mutex<bool>>,
+    /// Shutdown-флаг: длинные циклы (синк сейвов) прерываются между файлами.
+    pub shutdown: Arc<AtomicBool>,
 }
 
 impl SharedState {
@@ -67,6 +72,7 @@ impl SharedState {
             dlc: Arc::new(Mutex::new(dlc)),
             notifications: Arc::new(Mutex::new(Vec::new())),
             online: Arc::new(Mutex::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -182,14 +188,58 @@ fn run(
         }
     }
 
-    // Главный цикл: команды + периодический синк раз в 60 секунд.
+    // Подсистема облачных сохранений поднимается только в активной сессии
+    // (спека game-sdk-cloud-saves-spec.md §2.2). В KnownLocal сети нет —
+    // изменения ждут следующего запуска через лаунчер.
+    let mut saves: Option<SavesSync> = None;
+    if *shared.online.lock().unwrap() {
+        let token = current_session_token(&shared);
+        let cache = shared.core.lock().unwrap().cache.clone();
+        if let (Some(token), Some(cache)) = (token, cache) {
+            saves = SavesSync::bootstrap(
+                api_url.clone(),
+                token,
+                cache,
+                shared.shutdown.clone(),
+            );
+        }
+    }
+
+    // Главный цикл: команды + тик подсистемы сейвов + синк очереди раз в 60 с.
+    // Короткий таймаут (0.5 с) нужен, чтобы debounce/backoff сейвов срабатывали
+    // вовремя, а Shutdown во время длинного цикла не ждал дольше бюджета.
+    let mut last_flush = Instant::now();
     loop {
-        match rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(Command::Shutdown) => break,
-            Ok(Command::Flush) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                flush_if_online(&client, &api_url, &shared);
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Command::Shutdown) => {
+                // Best-effort flush очереди заливки с бюджетом (спека §4.3).
+                if let Some(sync) = saves.as_mut() {
+                    sync.shutdown_flush();
+                }
+                break;
             }
+            Ok(Command::SyncSaves) => {
+                if let Some(sync) = saves.as_mut() {
+                    sync.request_sync();
+                }
+                // Синк не поднят (нет сессии / SAVES_DISABLED /
+                // GW_DISABLE_SAVES=1): файлы на диске никуда не деваются,
+                // зальются при следующем запуске через лаунчер (спека §3).
+            }
+            Ok(Command::Flush) => {
+                flush_if_online(&client, &api_url, &shared);
+                last_flush = Instant::now();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if let Some(sync) = saves.as_mut() {
+            sync.tick();
+        }
+        if last_flush.elapsed() >= Duration::from_secs(60) {
+            flush_if_online(&client, &api_url, &shared);
+            last_flush = Instant::now();
         }
     }
 
@@ -236,7 +286,9 @@ fn bootstrap_session(
                         clear_pending(shared);
                         return false;
                     }
-                    Ok(Command::Flush) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Ok(Command::Flush)
+                    | Ok(Command::SyncSaves)
+                    | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         // Повторяем установку сессии.
                     }
                 }

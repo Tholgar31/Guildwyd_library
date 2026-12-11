@@ -130,6 +130,9 @@ namespace GuildWyd
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "GW_SetAchievementCallback")]
         static extern void GW_SetAchievementCallback_raw(NativeAchievementCb cb, IntPtr user);
 
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, EntryPoint = "GW_SyncSaves")]
+        internal static extern Result GW_SyncSaves_raw();
+
         // ---- Публичный API ---------------------------------------------------------
 
         /// <summary>
@@ -186,5 +189,21 @@ namespace GuildWyd
             if (_nativeCb == null) _nativeCb = OnNativeAchievement;
             GW_SetAchievementCallback_raw(_nativeCb, IntPtr.Zero);
         }
+    }
+
+    /// <summary>
+    /// Облачные сохранения (спека cloud-saves §10). Автоматический режим не
+    /// требует кода: SDK сам докачивает сейвы при старте сессии и заливает
+    /// изменения в фоне. SyncNow() — ручной синк для момента, когда сейв
+    /// гарантированно дописан (после сохранения, при выходе в меню).
+    /// </summary>
+    public static class Saves
+    {
+        /// <summary>
+        /// Запросить немедленный синк сохранений. Неблокирующе: команда уходит
+        /// в фоновый поток DLL. Повторный вызов во время идущего синка — no-op.
+        /// В офлайне (Result.Ok) задача запомнится и выполнится при появлении сессии.
+        /// </summary>
+        public static Result SyncNow() => SDK.GW_SyncSaves_raw();
     }
 }

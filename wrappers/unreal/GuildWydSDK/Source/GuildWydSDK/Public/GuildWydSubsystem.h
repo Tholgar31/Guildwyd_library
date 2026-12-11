@@ -81,11 +81,20 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "GuildWyd")
 	EGuildWydState GetState() const;
 
+	/**
+	 * Запросить немедленный синк облачных сохранений (спека cloud-saves §10).
+	 * Неблокирующе: команда уходит в фоновый поток DLL. Автоматический режим
+	 * (докачка при старте сессии + заливка изменений) работает без этого вызова.
+	 * @return true, если команда принята (false — SDK выключен или нет идентичности).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GuildWyd")
+	bool SyncSaves();
+
 private:
 	void* DllHandle = nullptr;
 	FTSTicker::FDelegateHandle TickerHandle;
 
-	// Разрешённые экспорты DLL (все 8 из gw_sdk.h). nullptr, если DLL не загрузилась.
+	// Разрешённые экспорты DLL (все 9 из gw_sdk.h). nullptr, если DLL не загрузилась.
 	struct FExports
 	{
 		typedef int32  (*InitFn)();
@@ -96,6 +105,7 @@ private:
 		typedef int32  (*UnlockAchievementFn)(const char*);
 		typedef int32  (*SetProgressFn)(const char*, uint32);
 		typedef void   (*SetCallbackFn)(void* /* GW_AchievementCb */, void*);
+		typedef int32  (*SyncSavesFn)();
 
 		InitFn              Init = nullptr;
 		ShutdownFn          Shutdown = nullptr;
@@ -105,6 +115,7 @@ private:
 		UnlockAchievementFn UnlockAchievement = nullptr;
 		SetProgressFn       SetAchievementProgress = nullptr;
 		SetCallbackFn       SetCallback = nullptr;
+		SyncSavesFn         SyncSaves = nullptr;
 
 		bool IsComplete() const;
 	} Exports;

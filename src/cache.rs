@@ -252,6 +252,17 @@ impl Cache {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
+    /// Каталог кэша пользователя (нужен подсистеме сейвов для манифеста и бэкапов).
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// Тестовый конструктор: Cache по произвольному каталогу без APPDATA.
+    #[cfg(test)]
+    pub(crate) fn for_test(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        Self { dir }
+    }
 }
 
 fn load_installations() -> InstallationsFile {
@@ -265,7 +276,7 @@ fn installations_path() -> PathBuf {
     cache_root().join("installations.json")
 }
 
-fn cache_root() -> PathBuf {
+pub(crate) fn cache_root() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         // Windows: %APPDATA%\GuildWyd\game-sdk
         PathBuf::from(appdata).join("GuildWyd").join("game-sdk")
@@ -286,10 +297,37 @@ pub fn now_iso8601() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    iso8601_from_secs(secs)
+}
+
+/// Unix-секунды → строка ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub(crate) fn iso8601_from_secs(secs: u64) -> String {
     let (days, rem) = (secs / 86400, secs % 86400);
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let (y, mo, d) = days_to_ymd(days);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Строка ISO-8601 → Unix-секунды. Принимает минимум `YYYY-MM-DDTHH:MM:SS`;
+/// дробные секунды и таймзона игнорируются (сервер отдаёт UTC с суффиксом `Z`).
+pub(crate) fn iso8601_to_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    let h: u32 = s.get(11..13)?.parse().ok()?;
+    let mi: u32 = s.get(14..16)?.parse().ok()?;
+    let sec: u32 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&mo) || d == 0 || d > 31 || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    let days = ymd_to_days(y, mo, d);
+    let secs = days * 86_400 + h as i64 * 3_600 + mi as i64 * 60 + sec as i64;
+    u64::try_from(secs).ok()
 }
 
 /// Дни с epoch → (год, месяц, день). Алгоритм Ховарда Хиннанта.
@@ -306,6 +344,17 @@ fn days_to_ymd(z: u64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// (год, месяц, день) → дни с epoch. Обратное преобразование к days_to_ymd.
+fn ymd_to_days(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp_adjusted = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = ((153 * mp_adjusted + 2) / 5 + d as i64 - 1) as i64;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +365,14 @@ mod tests {
         let second = Cache::current_install_id().expect("install id");
         assert_eq!(first, second);
         assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn iso8601_roundtrip() {
+        let s = "2026-12-11T18:00:00Z";
+        let secs = iso8601_to_secs(s).expect("parse");
+        assert_eq!(iso8601_from_secs(secs), s);
+        assert!(iso8601_to_secs("не дата").is_none());
+        assert!(iso8601_to_secs("2026-13-11T18:00:00Z").is_none());
     }
 }

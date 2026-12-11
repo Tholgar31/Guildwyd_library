@@ -1,8 +1,8 @@
 [package]
 name = "guildwyd-game-sdk"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-description = "Нативный in-game SDK платформы GuildWyd: сессии, ачивки, DLC. Rust-ядро со стабильным C ABI (см. docs/game-sdk-auto-init-spec.md)."
+description = "Нативный in-game SDK платформы GuildWyd: сессии, ачивки, DLC, облачные сохранения. Rust-ядро со стабильным C ABI (см. docs/game-sdk-auto-init-spec.md, docs/game-sdk-cloud-saves-spec.md)."
 license = "Apache-2.0"
 repository = "https://github.com/Tholgar31/Guildwyd_library"
 readme = "README.md"
@@ -21,7 +21,22 @@ crate-type = ["cdylib", "rlib"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+base64 = "0.22"
 reqwest = { version = "0.12", features = ["blocking", "json", "native-tls"], default-features = false }
+
+# Файловый watcher облачных сейвов (ReadDirectoryChangesW, спека cloud-saves §4.1.5).
+[target."cfg(windows)".dependencies]
+winapi = { version = "0.3", features = [
+    "errhandlingapi",
+    "fileapi",
+    "handleapi",
+    "ioapiset",
+    "minwinbase",
+    "synchapi",
+    "winbase",
+    "winnt",
+    "winerror",
+] }
 
 # Только для examples (demo_game, clicker_game): окно кликера на WinAPI.
 [dev-dependencies]

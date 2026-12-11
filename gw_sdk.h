@@ -110,6 +110,18 @@ enum GW_Result GW_SetAchievementProgress(const char *api_name,
                                          uint32_t progress);
 
 /**
+ * Запросить немедленную синхронизацию сохранений.
+ *
+ * Неблокирующе: кладёт команду в worker, возвращает сразу. Повторный вызов
+ * во время идущего синка — no-op (спека cloud-saves §3).
+ *
+ * Коды: `Ok` — синк поставлен в очередь (в `KnownLocal`/`Offline` задача
+ * запоминается и выполнится при появлении сессии); `NotInitialized` —
+ * `GW_Init` не вызывался; `NoLauncher` — нет идентичности, синк невозможен.
+ */
+enum GW_Result GW_SyncSaves(void);
+
+/**
  * Регистрация колбэка на разблокировку. Можно до GW_Init.
  */
 void GW_SetAchievementCallback(GW_AchievementCb cb, void *user);

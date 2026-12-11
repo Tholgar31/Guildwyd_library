@@ -16,6 +16,7 @@ typedef bool(__cdecl *pfn_IsDlc)(uint64_t);
 typedef enum GW_Result(__cdecl *pfn_Unlock)(const char *);
 typedef enum GW_Result(__cdecl *pfn_Progress)(const char *, uint32_t);
 typedef void(__cdecl *pfn_SetCb)(GW_AchievementCb, void *);
+typedef enum GW_Result(__cdecl *pfn_SyncSaves)(void);
 
 static void __cdecl on_unlock(const char *api_name, const char *title, const char *icon, void *user)
 {
@@ -39,9 +40,10 @@ int main(int argc, char **argv)
     const char *names[] = {
         "GW_Init", "GW_Shutdown", "GW_Tick", "GW_GetState",
         "GW_IsDlcInstalled", "GW_UnlockAchievement",
-        "GW_SetAchievementProgress", "GW_SetAchievementCallback"};
-    void *ptrs[8] = {0};
-    for (int i = 0; i < 8; i++)
+        "GW_SetAchievementProgress", "GW_SetAchievementCallback",
+        "GW_SyncSaves"};
+    void *ptrs[9] = {0};
+    for (int i = 0; i < 9; i++)
     {
         ptrs[i] = (void *)GetProcAddress(h, names[i]);
         if (!ptrs[i])
@@ -50,7 +52,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    printf("OK  all 8 exports resolved\n");
+    printf("OK  all 9 exports resolved\n");
 
     pfn_Init init = (pfn_Init)ptrs[0];
     pfn_Shutdown shutdown = (pfn_Shutdown)ptrs[1];
@@ -59,6 +61,7 @@ int main(int argc, char **argv)
     pfn_Unlock unlock = (pfn_Unlock)ptrs[5];
     pfn_Progress progress = (pfn_Progress)ptrs[6];
     pfn_SetCb set_cb = (pfn_SetCb)ptrs[7];
+    pfn_SyncSaves sync_saves = (pfn_SyncSaves)ptrs[8];
 
     set_cb((GW_AchievementCb)on_unlock, NULL);
 
@@ -72,6 +75,10 @@ int main(int argc, char **argv)
 
     printf("state after init  = %d (1=NoLauncher, 2=Offline, 3=Online)\n", (int)get_state());
     printf("unlock            = %d\n", (int)unlock("first_blood"));
+
+    /* GW_SyncSaves: без идентичности — NoLauncher, иначе OK (спека cloud-saves §3). */
+    printf("sync_saves        = %d (4=NoLauncher допустим без лаунчера)\n", (int)sync_saves());
+    (void)progress;
 
     for (int i = 0; i < 3; i++)
     {

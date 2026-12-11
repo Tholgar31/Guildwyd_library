@@ -37,7 +37,7 @@ void UGuildWydSubsystem::OnNativeAchievement(const char* ApiName, const char* Ti
 bool UGuildWydSubsystem::FExports::IsComplete() const
 {
 	return Init && Shutdown && Tick && GetState && IsDlcInstalled
-		&& UnlockAchievement && SetAchievementProgress && SetCallback;
+		&& UnlockAchievement && SetAchievementProgress && SetCallback && SyncSaves;
 }
 
 void UGuildWydSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -104,11 +104,12 @@ bool UGuildWydSubsystem::LoadDll()
 	Exports.UnlockAchievement  = reinterpret_cast<FExports::UnlockAchievementFn>(FPlatformProcess::GetDllExport(DllHandle, TEXT("GW_UnlockAchievement")));
 	Exports.SetAchievementProgress = reinterpret_cast<FExports::SetProgressFn>  (FPlatformProcess::GetDllExport(DllHandle, TEXT("GW_SetAchievementProgress")));
 	Exports.SetCallback        = reinterpret_cast<FExports::SetCallbackFn>      (FPlatformProcess::GetDllExport(DllHandle, TEXT("GW_SetAchievementCallback")));
+	Exports.SyncSaves          = reinterpret_cast<FExports::SyncSavesFn>        (FPlatformProcess::GetDllExport(DllHandle, TEXT("GW_SyncSaves")));
 
 	if (!Exports.IsComplete())
 	{
 		// DLL есть, но ABI не совпал (чужеродная/битая DLL) — выключаемся, игра продолжает работать.
-		UE_LOG(LogGuildWyd, Error, TEXT("guildwyd_game_sdk.dll загружена, но не все 8 экспортов найдены — SDK выключен"));
+		UE_LOG(LogGuildWyd, Error, TEXT("guildwyd_game_sdk.dll загружена, но не все 9 экспортов найдены — SDK выключен"));
 		UnloadDll();
 		return false;
 	}
@@ -171,4 +172,13 @@ EGuildWydState UGuildWydSubsystem::GetState() const
 		return EGuildWydState::Uninitialized;
 	}
 	return static_cast<EGuildWydState>(Exports.GetState());
+}
+
+bool UGuildWydSubsystem::SyncSaves()
+{
+	if (!Exports.SyncSaves)
+	{
+		return false;
+	}
+	return Exports.SyncSaves() == GWResult::Ok;
 }

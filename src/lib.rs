@@ -10,10 +10,12 @@
 
 mod cache;
 mod notify;
+mod saves;
 mod worker;
 
 use cache::{Cache, Event};
 use std::ffi::{c_char, CStr, CString};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use worker::{Command, Identity, SharedState, WorkerHandle};
 
@@ -162,6 +164,9 @@ pub extern "C" fn GW_Shutdown() {
     let _ = std::panic::catch_unwind(|| {
         if let Some(m) = SDK.get() {
             let mut st = m.lock().unwrap();
+            // Флаг прерывает длинные циклы (синк сейвов) между файлами до
+            // отправки команды — worker отвечает быстрее.
+            st.shared.shutdown.store(true, Ordering::SeqCst);
             let _ = st.worker.tx.send(Command::Shutdown);
             if let Some(j) = st.worker.join.take() {
                 let _ = j.join();
@@ -297,6 +302,33 @@ fn enqueue_achievement(api_name: *const c_char, progress: Option<u32>) -> GW_Res
             let _ = st.worker.tx.send(Command::Flush);
         }
         result
+    })
+    .unwrap_or(GW_Result::InternalError)
+}
+
+/// Запросить немедленную синхронизацию сохранений.
+///
+/// Неблокирующе: кладёт команду в worker, возвращает сразу. Повторный вызов
+/// во время идущего синка — no-op (спека cloud-saves §3).
+///
+/// Коды: `Ok` — синк поставлен в очередь (в `KnownLocal`/`Offline` задача
+/// запоминается и выполнится при появлении сессии); `NotInitialized` —
+/// `GW_Init` не вызывался; `NoLauncher` — нет идентичности, синк невозможен.
+#[no_mangle]
+pub extern "C" fn GW_SyncSaves() -> GW_Result {
+    std::panic::catch_unwind(|| {
+        let Some(m) = SDK.get() else {
+            return GW_Result::NotInitialized;
+        };
+        let st = m.lock().unwrap();
+        let identity = st.shared.core.lock().unwrap().identity.clone();
+        match identity {
+            Identity::Unknown => GW_Result::NoLauncher,
+            _ => {
+                let _ = st.worker.tx.send(Command::SyncSaves);
+                GW_Result::Ok
+            }
+        }
     })
     .unwrap_or(GW_Result::InternalError)
 }

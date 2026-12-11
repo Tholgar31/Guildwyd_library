@@ -16,6 +16,7 @@
 |---|---|
 | **Достижения** | Игра вызывает `GW_UnlockAchievement("first_blood")` — неблокирующе. Игрок видит уведомление (тост) прямо в игре, ачивка появляется в его кабинете на платформе |
 | **Прогрессные ачивки** | `GW_SetAchievementProgress("kill_100", 42)` — сервер сам разблокирует при достижении цели |
+| **Облачные сейвы** | SDK сам докачивает сейвы при старте сессии и заливает изменения в фоне (watcher по каталогам из серверного конфига); ручной синк — `GW_SyncSaves()`. Конфликты — last-write-wins, проигравшая копия в бэкап на диске (спека [docs/game-sdk-cloud-saves-spec.md](docs/game-sdk-cloud-saves-spec.md)) |
 | **Проверка DLC** | `GW_IsDlcInstalled(5)` — мгновенно, из локального кэша |
 | **Офлайн-режим** | Нет лаунчера или интернета — события пишутся в очередь на диск и досылаются при первом удобном случае. Игра не блокируется никогда |
 | **Авто-уведомления** | Тосты показывает лаунчер GuildWyd — игре не нужно рисовать UI |
@@ -117,7 +118,7 @@ SDK обменивает тикет на сервере и получает `gam
 
 ---
 
-## Возможности API (всего 8 функций)
+## Возможности API (всего 9 функций)
 
 ```c
 enum GW_Result GW_Init(void);                            // инициализация
@@ -128,6 +129,7 @@ bool            GW_IsDlcInstalled(uint64_t dlc_id);      // DLC из кэша
 enum GW_Result  GW_UnlockAchievement(const char *api);   // ачивка
 enum GW_Result  GW_SetAchievementProgress(const char *api, uint32_t progress);
 void            GW_SetAchievementCallback(GW_AchievementCb cb, void *user);
+enum GW_Result  GW_SyncSaves(void);                      // ручной синк облачных сейвов
 ```
 
 Полный C-заголовок с комментариями — [`gw_sdk.h`](gw_sdk.h). Протокол auto-init, очередь, ретраи, состояния — в **[спецификации auto-init](docs/game-sdk-auto-init-spec.md)**.
@@ -154,7 +156,8 @@ cargo run --example demo_game --release
 ## Структура репозитория
 
 ```
-src/            Rust-ядро (lib.rs, worker.rs — фоновый синк, cache.rs — офлайн-очередь, notify.rs — тосты)
+src/            Rust-ядро (lib.rs, worker.rs — фоновый синк, cache.rs — офлайн-очередь,
+                notify.rs — тосты, saves.rs — облачные сохранения, спека docs/game-sdk-cloud-saves-spec.md)
 gw_sdk.h        C-заголовок (cbindgen, коммитим для удобства)
 cbindgen.toml   конфиг генерации заголовка
 c_import_test.c пример динамической загрузки из чистого C
